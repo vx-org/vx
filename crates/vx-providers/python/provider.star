@@ -82,16 +82,54 @@ _PBS_TRIPLES = {
 }
 
 _BUNDLE_RELEASES = {"3.7.9": "python-3.7.9"}
+# The pinned 3.7.9 portable build must not be replaced by a Rez bundle:
+# upstream release discovery drifted, so the verified asset and digest win.
+_REZ_BUNDLE_RELEASES = {
+    version: tag for version, tag in _BUNDLE_RELEASES.items()
+    if not version.startswith("3.7.")
+}
 _REZ_SDK = rez_bundle_source(
     "vx-org", "python", "python",
     targets = {key: triple for key, triple in _PBS_TRIPLES.items() if key.endswith("/x64")},
     programs = {"python": "python"},
-    release_tags = _BUNDLE_RELEASES,
+    release_tags = _REZ_BUNDLE_RELEASES,
 )
 rez_fetch_versions = _REZ_SDK["fetch_versions"]
 rez_download_url = _REZ_SDK["download_url"]
 rez_install_layout = _REZ_SDK["install_layout"]
 rez_bundle = _REZ_SDK["rez_bundle"]
+
+_LEGACY_37_ASSETS = {
+    # Fixed lifecycle catalog: release metadata must not select a different
+    # artifact after upstream stops publishing this Python line.
+    # Digests are VX intake pins of official HTTPS release assets; these old
+    # releases publish no checksums or signatures. They are not publisher hashes.
+    "windows/x64": {
+        "release": "20200822",
+        "asset": "cpython-3.7.9-x86_64-pc-windows-msvc-shared-pgo-20200823T0118.tar.zst",
+        "sha256": "8769a244cfe54c32c5253b78897a0fe82fe419dfde653b1afc3f5f20594cca89",
+        "asset_id": 24195911,
+        "size": 31429615,
+        "required_paths": ["Lib/site.py", "Lib/venv/__init__.py", "include/Python.h", "libs/python37.lib"],
+    },
+    "macos/x64": {
+        # The 20200822 build has an unwanted libintl.dylib dependency.
+        "release": "20200823",
+        "asset": "cpython-3.7.9-x86_64-apple-darwin-pgo-20200823T2228.tar.zst",
+        "sha256": "53657e7712cc7b24491fb1fc66dcc8f47a577fc77df137178746987ba4c5afb8",
+        "asset_id": 24211674,
+        "size": 26136896,
+        "required_paths": ["lib/python3.7/site.py", "lib/python3.7/venv/__init__.py", "include/python3.7m/Python.h", "lib/libpython3.7m.a", "lib/libpython3.7m.dylib"],
+    },
+    "linux/x64": {
+        "release": "20200822",
+        "asset": "cpython-3.7.9-x86_64-unknown-linux-gnu-pgo-20200823T0036.tar.zst",
+        "sha256": "c6d6256d13e929e77e7ee6e53470fe63ad19d173fee6d56bb1b2dbda67081543",
+        "asset_id": 24195897,
+        "size": 28357634,
+        "required_paths": ["lib/python3.7/site.py", "lib/python3.7/venv/__init__.py", "include/python3.7m/Python.h", "lib/libpython3.7m.a", "lib/libpython3.7m.so.1.0"],
+    },
+}
 
 _PYPY27_VERSION = "2.7.18"
 _PYPY27_ASSETS = {
@@ -115,19 +153,29 @@ def _bundle_install_dir(asset, version):
 def _is_pypy27(version):
     return version == _PYPY27_VERSION
 
+def _legacy37_artifact(ctx, version):
+    if version != "3.7.9":
+        fail("Python {} has no pinned portable build; request Python 3.7.9 explicitly".format(version))
+    platform = _platform_key(ctx)
+    artifact = _LEGACY_37_ASSETS.get(platform)
+    if artifact == None:
+        fail("Python 3.7.9 portable build unavailable for {}; supported platforms: Windows x64, Linux x64, macOS x64".format(platform))
+    return artifact
+
 # ---------------------------------------------------------------------------
 # download_url — python-build-standalone asset
 # ---------------------------------------------------------------------------
 
 def download_url(ctx, version):
-    if version in _BUNDLE_RELEASES:
-        asset = rez_download_url(ctx, version)
-        return asset if asset["supported"] else None
     if _is_pypy27(version):
         asset = _PYPY27_ASSETS.get(_platform_key(ctx))
         if not asset:
             return None
         return "https://downloads.python.org/pypy/{}".format(asset)
+
+    if version.startswith("3.7."):
+        artifact = _legacy37_artifact(ctx, version)
+        return github_asset_url("astral-sh", "python-build-standalone", artifact["release"], artifact["asset"])
 
     triple = _pbs_triple(ctx)
     if not triple:
@@ -135,6 +183,9 @@ def download_url(ctx, version):
     build_tag = ctx.version_date
     if not build_tag:
         return None
+    if version in _BUNDLE_RELEASES:
+        asset = rez_download_url(ctx, version)
+        return asset if asset["supported"] else None
     asset = "cpython-{}+{}-{}-install_only_stripped.tar.gz".format(version, build_tag, triple)
     return github_asset_url("astral-sh", "python-build-standalone", build_tag, asset)
 
@@ -160,6 +211,21 @@ def install_layout(ctx, version):
             "type":             "archive",
             "strip_prefix":     strip,
             "executable_paths": exe_paths,
+        }
+
+    if version.startswith("3.7."):
+        artifact = _legacy37_artifact(ctx, version)
+        if ctx.platform.os == "windows":
+            exe_paths = ["python.exe"]
+        else:
+            exe_paths = ["bin/python3", "bin/python3.7", "bin/python"]
+        return {
+            "type":             "archive",
+            "strip_prefix":     "python/install",
+            "executable_paths": exe_paths,
+            "required_paths":   artifact["required_paths"],
+            "sha256":           artifact["sha256"],
+            "mirror_urls":      [],
         }
 
     if version in _BUNDLE_RELEASES:
@@ -191,8 +257,11 @@ def install_layout(ctx, version):
 def store_root(ctx):
     return ctx.vx_home + "/store/python"
 
+def _uses_rez_bundle(version):
+    return version in _BUNDLE_RELEASES and not version.startswith("3.7.")
+
 def get_execute_path(ctx, version):
-    if version in _BUNDLE_RELEASES:
+    if _uses_rez_bundle(version):
         layout = install_layout(ctx, version)
         if layout:
             return ctx.install_dir + "/" + layout["executable_paths"][0]
@@ -213,7 +282,7 @@ def environment(ctx, version):
     # auto-detects its prefix.  Setting PYTHONHOME incorrectly causes
     # "ModuleNotFoundError: No module named 'encodings'" (see #696).
     install_dir = ctx.install_dir
-    if version in _BUNDLE_RELEASES:
+    if _uses_rez_bundle(version):
         asset = rez_download_url(ctx, version)
         if asset["supported"]:
             install_dir = install_dir + "/" + _bundle_install_dir(asset, version)
