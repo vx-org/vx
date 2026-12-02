@@ -251,7 +251,7 @@ impl StarlarkProvider {
             .await
             .map_err(|e| Error::EvalError(format!("GitHub API fetch failed: {}", e)))?;
 
-        let versions: Vec<VersionInfo> = runtime_versions
+        let mut versions: Vec<VersionInfo> = runtime_versions
             .into_iter()
             .map(|v| VersionInfo {
                 version: v.version,
@@ -260,6 +260,25 @@ impl StarlarkProvider {
                 date: v.released_at.map(|dt| dt.to_rfc3339()),
             })
             .collect();
+
+        // A provider can also ship reviewed versions from a separate bundle repository.
+        if let Some(included) = descriptor.get("include_versions") {
+            let included: Vec<String> = serde_json::from_value(included.clone())
+                .map_err(|e| Error::EvalError(format!("invalid include_versions: {e}")))?;
+            for version in included {
+                if !versions.iter().any(|entry| entry.version == version) {
+                    versions.push(VersionInfo {
+                        version,
+                        lts: false,
+                        stable: true,
+                        date: None,
+                    });
+                }
+            }
+            versions.sort_by(|a, b| {
+                vx_version_fetcher::version_utils::compare_versions(&b.version, &a.version)
+            });
+        }
 
         debug!(
             provider = %self.meta.name,
@@ -394,13 +413,19 @@ impl StarlarkProvider {
             .get("tool")
             .and_then(|tool| tool.as_str())
             .map(str::to_string);
+        let release_tags = descriptor
+            .get("release_tags")
+            .and_then(|tags| tags.as_object())
+            .cloned();
 
         let fetcher =
             VersionFetcherBuilder::custom_api(url_owned.clone(), move |raw: &serde_json::Value| {
                 let versions = match transform_owned.as_str() {
-                    "rez_bundle_versions" => {
-                        Self::transform_rez_bundle_versions(raw, rez_tool.as_deref())?
-                    }
+                    "rez_bundle_versions" => Self::transform_rez_bundle_versions(
+                        raw,
+                        rez_tool.as_deref(),
+                        release_tags.as_ref(),
+                    )?,
                     "go_versions" => Self::transform_go_versions(raw)?,
                     "nodejs_org" => Self::transform_nodejs_org(raw)?,
                     "pypi" => Self::transform_pypi(raw)?,
@@ -1044,6 +1069,7 @@ impl StarlarkProvider {
     fn transform_rez_bundle_versions(
         raw: &serde_json::Value,
         tool: Option<&str>,
+        release_tags: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> Result<Vec<VersionInfo>> {
         let bundles = raw.get("bundles").and_then(|bundles| bundles.as_array());
         let mut published: std::collections::HashMap<String, String> =
@@ -1071,7 +1097,10 @@ impl StarlarkProvider {
                         .get("version")
                         .and_then(|version| version.as_str())
                         .filter(|version| !version.is_empty())?;
-                    let tag = format!("{}-{}", tool.unwrap_or_default(), version);
+                    let tag = match release_tags {
+                        Some(tags) => tags.get(version)?.as_str()?.to_owned(),
+                        None => format!("{}-{}", tool.unwrap_or_default(), version),
+                    };
                     Some((version.to_string(), published.get(&tag).cloned()))
                 })
                 .collect(),
@@ -1090,7 +1119,15 @@ impl StarlarkProvider {
                     .filter_map(|release| {
                         let tag = release.get("tag_name")?.as_str()?;
                         let prefix = format!("{}-", tool.unwrap_or_default());
-                        let version = tag.strip_prefix(&prefix)?;
+                        let version = match release_tags {
+                            Some(tags) => tags
+                                .iter()
+                                .find(|(_, value)| value.as_str() == Some(tag))?
+                                .0
+                                .as_str(),
+                            None => tag.strip_prefix(&prefix)?,
+                        };
+                        let asset_prefix = format!("{prefix}{version}-");
 
                         let assets = release.get("assets")?.as_array()?;
                         let names: Vec<&str> = assets
@@ -1099,9 +1136,7 @@ impl StarlarkProvider {
                             .collect();
                         let has_index = names.contains(&"index.json");
                         let has_bundle = names.iter().any(|name| {
-                            name.strip_prefix(tag)
-                                .is_some_and(|suffix| suffix.starts_with('-'))
-                                && name.ends_with(".rez.tar.zst")
+                            name.starts_with(&asset_prefix) && name.ends_with(".rez.tar.zst")
                         });
                         if !has_index || !has_bundle {
                             return None;

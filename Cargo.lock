@@ -2252,6 +2252,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "json5"
+version = "1.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c1d229cedc4e210dd2e2a6cdc59e36ce28e7338fb69367d0d2566e26de7d599"
+dependencies = [
+ "serde",
+ "ucd-trie",
+]
+
+[[package]]
 name = "lalrpop-util"
 version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3438,10 +3448,11 @@ checksum = "1e061d1b48cb8d38042de4ae0a7a6401009d6143dc80d2e2d6f31f0bdd6470c7"
 
 [[package]]
 name = "rez-next-common"
-version = "0.3.10"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab8a9acea37a9712050abd6e735fb9db5bf60e203dbe5778ccafbb6af248a83f"
+checksum = "5aeedcf3e3a0bd12bfe5c544ca644dc8d9064ada298ff45aff1a682d31a9e13f"
 dependencies = [
+ "rez-next-config",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3449,10 +3460,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "rez-next-context"
-version = "0.3.10"
+name = "rez-next-config"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56a964adb0584e1fdae20b63d9e22c0b74715f1a0ae70ea08c845b34c8d8e592"
+checksum = "b2588c0d4ba7fa12d01bb21314ced2b31ea6c29a8e6618b6a41b5332e4e7186e"
+dependencies = [
+ "dirs 7.0.0",
+ "json5",
+ "once_cell",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror",
+ "toml",
+ "tracing",
+]
+
+[[package]]
+name = "rez-next-context"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5518854d170b559f7d5aabce27cee385a87a9e548f5f1e1102b984ab6322d9b8"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3472,9 +3500,9 @@ dependencies = [
 
 [[package]]
 name = "rez-next-package"
-version = "0.3.10"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d3588d0158b3e3f19efcbb674b1e28cccb2ab1794f36b0ba1b53466812e05f6"
+checksum = "0c55763323225ccbecfd502d698a2633848542c8f843c995737acc1ae2d43b2e"
 dependencies = [
  "base64 0.23.1",
  "bincode",
@@ -3501,14 +3529,15 @@ dependencies = [
 
 [[package]]
 name = "rez-next-repository"
-version = "0.3.10"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "361f10e243dd3012a956b8d906f87c3fd2d3e5d4ecee37ec7a459d2730fec028"
+checksum = "c3dddffc8db8734a83abddb9561ab8628a00ad3dca9ca27eac461d98219eeee7"
 dependencies = [
  "ahash",
  "async-trait",
  "chrono",
  "dashmap",
+ "filetime",
  "futures",
  "lru 0.18.5",
  "memmap2",
@@ -3529,9 +3558,9 @@ dependencies = [
 
 [[package]]
 name = "rez-next-rex"
-version = "0.3.10"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "deb998d6cdc91735c13f105f344bb4b129f7a16337855e907fe780ae87bfc380"
+checksum = "686ec7a2a6ff6ef767e8afbc20f8d6178efd99b288e0c62fdd8fb987be99761f"
 dependencies = [
  "regex",
  "rez-next-common",
@@ -3541,9 +3570,9 @@ dependencies = [
 
 [[package]]
 name = "rez-next-runtime"
-version = "0.3.10"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a25a55055f9156aaa31d0c4595b159b508f2f85ad9bda7bb1eda2d1d8a7a238"
+checksum = "c24737073b93f65c036fe080cf9944011734472a0239d746507591341bfaab24"
 dependencies = [
  "async-trait",
  "clap",
@@ -3561,9 +3590,9 @@ dependencies = [
 
 [[package]]
 name = "rez-next-solver"
-version = "0.3.10"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0930fc8ad5142d530ee458834dd43ff9ba32c46c34c6eb0df304080b84965788"
+checksum = "d6213a12dd06504ba71c8804d50f87f21bd44b1de7219a5435d53aa771cec2f3"
 dependencies = [
  "dashmap",
  "futures",
@@ -3581,9 +3610,9 @@ dependencies = [
 
 [[package]]
 name = "rez-next-version"
-version = "0.3.10"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eaa0eb4a838c240d3f73f55bff763e112efc76c748e4388a687e91f1ffbb437c"
+checksum = "d2696aec14f46f0d02536cad5ad07147049987974b3fb45049896e59df9f1f20"
 dependencies = [
  "ahash",
  "once_cell",
@@ -5097,6 +5126,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
+name = "ucd-trie"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f20bdbfc9915686faa18fb5bbe8b4552778505defbf9f12289beefbc44092a6"
+
+[[package]]
 name = "unic-char-property"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5713,9 +5748,8 @@ dependencies = [
 
 [[package]]
 name = "vx-rez-adapter"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeb3ea293e4cd81e8b8051a326950a02b8f5e4fcad55679531d79f048306c4ac"
+version = "0.1.2"
+source = "git+https://github.com/vx-org/vx-rez-adapter?rev=2134ed913f65cf1964e035b8eeb39bbec3cedafc#2134ed913f65cf1964e035b8eeb39bbec3cedafc"
 dependencies = [
  "rez-next-runtime",
  "tokio",

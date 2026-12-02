@@ -40,7 +40,7 @@ _DEFAULT_TARGETS = {
 
 def rez_bundle_source(owner, repo, tool, targets = None, unsupported_targets = {},
                       programs = {}, versions_url = None,
-                      bundle_schema_version = 1, published = True):
+                      bundle_schema_version = 1, published = True, release_tags = None):
     """Create provider functions for immutable Rez package bundle releases.
 
     `targets` maps either a vx `os/arch` pair or an exact target triple to the
@@ -53,6 +53,8 @@ def rez_bundle_source(owner, repo, tool, targets = None, unsupported_targets = {
     Set `published = False` while no release exists yet. The runtime bridge
     asks every provider for a bundle, so leaving it enabled would make vx try
     to activate one from an ordinary installation and fail during prepare.
+    With `release_tags`, only explicitly mapped versions activate a bundle.
+    Values can name immutable packaging revisions such as tool-1.0.0-r1.
     """
     if versions_url == None:
         versions_url = "https://api.github.com/repos/{}/{}/releases?per_page=100".format(
@@ -67,6 +69,7 @@ def rez_bundle_source(owner, repo, tool, targets = None, unsupported_targets = {
             "url": versions_url,
             "transform": "rez_bundle_versions",
             "tool": tool,
+            "release_tags": release_tags,
         }
 
     def download_url(ctx, version):
@@ -84,7 +87,11 @@ def rez_bundle_source(owner, repo, tool, targets = None, unsupported_targets = {
                 "reason": unsupported_reason or _unsupported_reason(ctx, tool, unsupported_targets),
             }
 
-        release_tag = "{}-{}".format(tool, version)
+        release_tag = (release_tags.get(version) if release_tags != None
+                       else "{}-{}".format(tool, version))
+        if not release_tag:
+            return {"__type": "rez_bundle_asset", "supported": False,
+                    "reason": "No reviewed Rez release for {} {}.".format(tool, version)}
         asset_name = "{}-{}-{}.rez.tar.zst".format(tool, version, triple)
         url = github_asset_url(owner, repo, release_tag, asset_name)
         return {
@@ -121,6 +128,8 @@ def rez_bundle_source(owner, repo, tool, targets = None, unsupported_targets = {
         runtime_name = ctx.runtime_name if ctx.runtime_name else tool
         program = programs.get(runtime_name, runtime_name)
         enabled = published and (len(programs) == 0 or runtime_name in programs)
+        if release_tags != None:
+            enabled = enabled and version in release_tags
         rez_platform = _rez_platform(ctx)
         rez_arch = _rez_arch(ctx)
         asset = download_url(ctx, version)

@@ -1,7 +1,6 @@
 //! Tests for Python provider legacy assets.
 //!
-//! Python 3.7.9 is available from the 20200822 release, but that release uses
-//! the older .tar.zst asset naming and `python/install` archive layout.
+//! Python 3.7.9 uses versioned Rez packages of historical standalone builds.
 //! Python 2.7 compatibility is provided via PyPy2.7 portable archives because
 //! python-build-standalone does not publish CPython 2.7 artifacts.
 
@@ -20,7 +19,7 @@ fn load_provider_content(provider_name: &str) -> (std::path::PathBuf, String) {
 }
 
 #[tokio::test]
-async fn test_python37_download_url_windows_uses_legacy_asset() {
+async fn test_python37_download_url_windows_uses_published_rez_asset() {
     let (star_path, content) = load_provider_content("python");
     let engine = StarlarkEngine::new();
     let mut ctx = vx_starlark::ProviderContext::new("python", std::env::temp_dir().join("vx-test"));
@@ -39,8 +38,8 @@ async fn test_python37_download_url_windows_uses_legacy_asset() {
         .unwrap();
 
     assert_eq!(
-        result.as_str().unwrap(),
-        "https://github.com/astral-sh/python-build-standalone/releases/download/20200822/cpython-3.7.9-x86_64-pc-windows-msvc-shared-pgo-20200823T0118.tar.zst"
+        result["url"],
+        "https://github.com/vx-org/python/releases/download/python-3.7.9/python-3.7.9-x86_64-pc-windows-msvc.rez.tar.zst"
     );
 }
 
@@ -67,7 +66,7 @@ async fn test_python37_download_url_unsupported_arm64_returns_none() {
 }
 
 #[tokio::test]
-async fn test_python37_install_layout_strips_legacy_install_directory() {
+async fn test_python37_install_layout_preserves_the_rez_repository() {
     let (star_path, content) = load_provider_content("python");
     let engine = StarlarkEngine::new();
     let mut ctx = vx_starlark::ProviderContext::new("python", std::env::temp_dir().join("vx-test"));
@@ -86,8 +85,11 @@ async fn test_python37_install_layout_strips_legacy_install_directory() {
     let layout = result.as_object().unwrap();
 
     assert_eq!(layout["type"], "archive");
-    assert_eq!(layout["strip_prefix"], "python/install");
-    assert_eq!(layout["executable_paths"][0], "bin/python3");
+    assert!(!layout.contains_key("strip_prefix"));
+    assert_eq!(
+        layout["executable_paths"][0],
+        "python/3.7.9/platform-linux/arch-x86_64/payload/install/bin/python"
+    );
 }
 
 #[tokio::test]
