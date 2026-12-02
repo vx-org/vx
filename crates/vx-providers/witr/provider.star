@@ -69,7 +69,7 @@ _ARCH_MAP = {
 # ---------------------------------------------------------------------------
 
 fetch_versions = make_fetch_versions("vx-org", "mirrors",
-    tag_prefix = "witr-")
+    tag_prefix = "witr-", include_versions = _BUNDLE_RELEASES.keys())
 
 # ---------------------------------------------------------------------------
 # download_url

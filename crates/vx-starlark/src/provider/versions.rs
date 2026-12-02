@@ -251,7 +251,7 @@ impl StarlarkProvider {
             .await
             .map_err(|e| Error::EvalError(format!("GitHub API fetch failed: {}", e)))?;
 
-        let versions: Vec<VersionInfo> = runtime_versions
+        let mut versions: Vec<VersionInfo> = runtime_versions
             .into_iter()
             .map(|v| VersionInfo {
                 version: v.version,
@@ -260,6 +260,25 @@ impl StarlarkProvider {
                 date: v.released_at.map(|dt| dt.to_rfc3339()),
             })
             .collect();
+
+        // A provider can also ship reviewed versions from a separate bundle repository.
+        if let Some(included) = descriptor.get("include_versions") {
+            let included: Vec<String> = serde_json::from_value(included.clone())
+                .map_err(|e| Error::EvalError(format!("invalid include_versions: {e}")))?;
+            for version in included {
+                if !versions.iter().any(|entry| entry.version == version) {
+                    versions.push(VersionInfo {
+                        version,
+                        lts: false,
+                        stable: true,
+                        date: None,
+                    });
+                }
+            }
+            versions.sort_by(|a, b| {
+                vx_version_fetcher::version_utils::compare_versions(&b.version, &a.version)
+            });
+        }
 
         debug!(
             provider = %self.meta.name,
