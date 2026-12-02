@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.9.39](https://github.com/vx-org/vx/compare/v0.9.38...v0.9.39) (2026-12-02)
+
+
+### Features
+
+* activate published Python and witr bundles with RezNext ([#1234](https://github.com/vx-org/vx/issues/1234)) ([1717570](https://github.com/vx-org/vx/commit/1717570568ddd84ed32959883f09837fb1ee360e))
+
+
+### Bug Fixes
+
+* publish WinGet updates from the maintainer fork ([#1235](https://github.com/vx-org/vx/issues/1235)) ([661e212](https://github.com/vx-org/vx/commit/661e212259543a4d5d4859b674208ffda2944bb5))
+* update Apple Silicon release runner ([4c2e8ef](https://github.com/vx-org/vx/commit/4c2e8ef9cf118775a954555c7bed4ecdb7964e88))
+
 ## [0.9.38](https://github.com/vx-org/vx/compare/v0.9.37...v0.9.38) (2026-11-24)
 
 
