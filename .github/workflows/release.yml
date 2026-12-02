@@ -566,6 +566,7 @@ jobs:
         uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: loonghao.vx
+          fork-user: loonghao
           release-tag: ${{ needs.plan.outputs.tag }}
           version: ${{ steps.version.outputs.version }}
           # Match ONLY cargo-dist original unversioned zip files to avoid duplicate entries.
