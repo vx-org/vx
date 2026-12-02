@@ -43,6 +43,48 @@ rez_bundle = _bundle["rez_bundle"]
 
 const RUST_PROVIDER_SOURCE: &str = include_str!("../../vx-providers/rust/provider.star");
 
+#[rstest]
+#[case("0.3.4", true)]
+#[case("0.3.3", false)]
+fn witr_uses_the_reviewed_bundle_only_for_its_published_version(
+    #[case] version: &str,
+    #[case] published: bool,
+) {
+    let engine = StarlarkEngine::new();
+    let context = ProviderContext::new("witr", std::env::temp_dir())
+        .with_platform(&windows_x64())
+        .with_runtime_name("witr");
+    let call = |function| {
+        engine
+            .call_function(
+                std::path::Path::new("<builtin:witr>"),
+                include_str!("../../vx-providers/witr/provider.star"),
+                function,
+                &context,
+                &[serde_json::json!(version)],
+            )
+            .expect("witr provider evaluates")
+    };
+    assert_eq!(call("rez_bundle")["enabled"], published);
+    let asset = call("download_url");
+    if published {
+        assert_eq!(asset["release_tag"], "witr-0.3.4-r1");
+        assert_eq!(
+            asset["url"],
+            "https://github.com/vx-org/witr/releases/download/witr-0.3.4-r1/witr-0.3.4-x86_64-pc-windows-msvc.rez.tar.zst"
+        );
+        assert_eq!(
+            call("install_layout")["executable_paths"][0],
+            "witr/0.3.4/platform-windows/arch-x86_64/payload/bin/witr.exe"
+        );
+    } else {
+        assert_eq!(
+            asset,
+            "https://github.com/vx-org/mirrors/releases/download/witr-0.3.3/witr-windows-amd64.zip"
+        );
+    }
+}
+
 fn windows_x64() -> PlatformInfo {
     PlatformInfo {
         os: "windows".to_string(),
@@ -325,7 +367,7 @@ async fn discovers_unique_versions_from_a_release_index() {
     })
     .to_string();
     let (url, server) = serve_json_once(body);
-    let provider = provider_with_versions_url(&url).await;
+    let provider = provider_with_versions_url(&url, "None").await;
 
     let versions = provider.fetch_versions().await.expect("index is parsed");
     server.join().expect("test server exits");
@@ -375,7 +417,7 @@ async fn discovers_only_complete_tool_releases_from_github_metadata() {
     ])
     .to_string();
     let (url, server) = serve_json_once(body);
-    let provider = provider_with_versions_url(&url).await;
+    let provider = provider_with_versions_url(&url, "None").await;
 
     let versions = provider
         .fetch_versions()
@@ -419,7 +461,24 @@ def rez_bundle(_ctx, _version):
     );
 }
 
-async fn provider_with_versions_url(url: &str) -> StarlarkProvider {
+#[tokio::test]
+async fn discovers_the_tool_version_from_a_mapped_packaging_revision() {
+    let body = serde_json::json!([{
+        "tag_name": "rust-1.95.0-r1",
+        "assets": [{"name": "index.json"}, {"name": "rust-1.95.0-x86_64-pc-windows-msvc.rez.tar.zst"}],
+    }, {
+        "tag_name": "rust-1.94.0",
+        "assets": [{"name": "index.json"}, {"name": "rust-1.94.0-x86_64-pc-windows-msvc.rez.tar.zst"}],
+    }]).to_string();
+    let (url, server) = serve_json_once(body);
+    let provider = provider_with_versions_url(&url, r#"{"1.95.0": "rust-1.95.0-r1"}"#).await;
+    let versions = provider.fetch_versions().await.expect("release is parsed");
+    server.join().expect("test server exits");
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].version, "1.95.0");
+}
+
+async fn provider_with_versions_url(url: &str, release_tags: &str) -> StarlarkProvider {
     let source = format!(
         r#"
 load("@vx//stdlib:rez.star", "rez_bundle_source")
@@ -432,6 +491,7 @@ _bundle = rez_bundle_source(
     "rust",
     targets = {{"windows/x64": "x86_64-pc-windows-msvc"}},
     versions_url = "{url}",
+    release_tags = {release_tags},
 )
 fetch_versions = _bundle["fetch_versions"]
 download_url = _bundle["download_url"]

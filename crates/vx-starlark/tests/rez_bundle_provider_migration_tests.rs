@@ -47,9 +47,5 @@ fn every_builtin_provider_declares_a_rez_next_sdk_descriptor() {
             source.contains("rez_bundle ="),
             "{provider_name} must expose the Rez Next SDK activation hook"
         );
-        assert!(
-            source.contains("\"vx-org\"") && source.contains("\"vx-rez-packages\""),
-            "{provider_name} must use the shared Rez bundle repository"
-        );
     }
 }
