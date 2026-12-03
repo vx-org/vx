@@ -2,11 +2,12 @@
 
 use crate::commands::dev::tools::get_registry;
 use crate::commands::setup::ConfigView;
-use crate::commands::tool_paths::build_runtime_spec;
+use crate::commands::tool_paths::{build_runtime_spec, installed_rez_bundles};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::env;
-use vx_env::ToolEnvironment;
+use vx_env::{ToolEnvironment, quote_arg};
+use vx_runtime::manifest_runtime::activate_rez_bundles;
 
 /// Output format for environment export
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +83,7 @@ pub async fn handle_export(config: &ConfigView, format: Option<String>) -> Resul
 /// Usage:
 /// - Bash/Zsh: `eval "$(vx env --export)"`
 /// - PowerShell: `Invoke-Expression (vx env --export --format powershell)`
-/// - GitHub Actions: `vx env --export --format github >> $GITHUB_ENV`
+/// - GitHub Actions: `eval "$(vx dev --export --format github)"`
 pub async fn generate_env_export(config: &ConfigView, format: ExportFormat) -> Result<String> {
     // System tool detection reads the Starlark provider handles, which are
     // registered lazily. Make sure they are available before resolving tools.
@@ -112,11 +113,21 @@ pub async fn generate_env_export(config: &ConfigView, format: ExportFormat) -> R
     }
 
     // Build environment using ToolEnvironment
-    let all_env_vars = ToolEnvironment::new()
+    let bundles = installed_rez_bundles(&registry, &context, &tool_specs).await?;
+    let parent = ToolEnvironment::new()
+        .isolation(config.isolation)
+        .passenv(config.passenv.clone())
         .tools_from_specs(tool_specs)
         .env_vars(&env_vars)
         .warn_missing(false)
         .build()?;
+
+    let mut all_env_vars = activate_rez_bundles(&bundles, parent).await?;
+    // The caller already has its parent environment. Serialize only explicit
+    // project variables and values changed by bundle activation.
+    all_env_vars.retain(|key, value| {
+        key == "PATH" || env_vars.contains_key(key) || env::var(key).as_ref().ok() != Some(value)
+    });
 
     // Extract PATH entries for export formatting
     let path = all_env_vars.get("PATH").cloned().unwrap_or_default();
@@ -133,6 +144,9 @@ pub async fn generate_env_export(config: &ConfigView, format: ExportFormat) -> R
         .map(|s| s.to_string())
         .collect();
 
+    all_env_vars.remove("PATH");
+    validate_exports(format, &path_entries, &all_env_vars)?;
+
     // Generate output based on format
     let output = match format {
         ExportFormat::Shell => generate_shell_export(&path_entries, &all_env_vars),
@@ -142,6 +156,51 @@ pub async fn generate_env_export(config: &ConfigView, format: ExportFormat) -> R
     };
 
     Ok(output)
+}
+
+fn validate_exports(
+    format: ExportFormat,
+    paths: &[String],
+    vars: &HashMap<String, String>,
+) -> Result<()> {
+    for key in vars.keys() {
+        let mut bytes = key.bytes();
+        anyhow::ensure!(
+            bytes
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+                && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+            "environment export requires portable variable names"
+        );
+    }
+    if format == ExportFormat::Batch {
+        anyhow::ensure!(
+            paths
+                .iter()
+                .chain(vars.values())
+                .all(|v| !v.contains(['\r', '\n', '"', '!'])),
+            "batch export cannot represent line breaks, double quotes, or exclamation marks"
+        );
+    }
+    if format == ExportFormat::GithubActions {
+        anyhow::ensure!(
+            paths.iter().all(|p| !p.contains(['\r', '\n'])),
+            "GitHub Actions PATH entries must fit on one line"
+        );
+    }
+    Ok(())
+}
+
+fn ps_literal(value: &str) -> String {
+    let mut literal = String::from("'");
+    for c in value.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            literal.push('\'');
+        }
+        literal.push(c);
+    }
+    literal.push('\'');
+    literal
 }
 
 fn generate_shell_export(path_entries: &[String], env_vars: &HashMap<String, String>) -> String {
@@ -193,7 +252,7 @@ fi
     // Export PATH
     if !path_entries.is_empty() {
         let paths = path_entries.join(":");
-        output.push_str(&format!("export PATH=\"{}:$PATH\"\n", paths));
+        output.push_str(&format!("export PATH={}:\"$PATH\"\n", quote_arg(&paths)));
     }
 
     // Export VX-specific environment variables
@@ -206,13 +265,15 @@ fi
         if key == "PATH" {
             continue; // Already handled
         }
-        // Escape special characters in value
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        output.push_str(&format!("export {}=\"{}\"\n", key, escaped));
+        output.push_str(&format!("export {}={}\n", key, quote_arg(value)));
     }
 
     // Update prompt to show vx environment
-    if !project_name.is_empty() {
+    if !project_name.is_empty()
+        && project_name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-".contains(c))
+    {
         output.push_str(&format!(
             "\n# Update prompt\nexport PS1=\"({}[vx]) ${{_OLD_VX_PS1:-\\w\\$ }}\"\n",
             project_name
@@ -285,9 +346,10 @@ if (-not $env:VX_DEV) {
     // Export PATH using single-quoted string for literal paths
     if !path_entries.is_empty() {
         let paths = path_entries.join(";");
-        // Escape single quotes in paths and use single-quoted string
-        let escaped_paths = paths.replace('\'', "''");
-        output.push_str(&format!("$env:PATH = '{};$env:PATH'\n", escaped_paths));
+        output.push_str(&format!(
+            "$env:PATH = {} + ';' + $env:PATH\n",
+            ps_literal(&paths)
+        ));
     }
 
     // Export VX-specific environment variables
@@ -300,14 +362,15 @@ if (-not $env:VX_DEV) {
         if key == "PATH" {
             continue; // Already handled
         }
-        // Use single-quoted string for literal values (no variable expansion)
-        // Escape single quotes by doubling them
-        let escaped = value.replace('\'', "''");
-        output.push_str(&format!("$env:{} = '{}'\n", key, escaped));
+        output.push_str(&format!("$env:{} = {}\n", key, ps_literal(value)));
     }
 
     // Update prompt to show vx environment
-    if !project_name.is_empty() {
+    if !project_name.is_empty()
+        && project_name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-".contains(c))
+    {
         output.push_str(&format!(
             r#"
 # Update prompt to show vx environment
@@ -347,7 +410,10 @@ fn generate_batch_export(path_entries: &[String], env_vars: &HashMap<String, Str
     // Export PATH
     if !path_entries.is_empty() {
         let paths = path_entries.join(";");
-        output.push_str(&format!("@set \"PATH={};%PATH%\"\n", paths));
+        output.push_str(&format!(
+            "@set \"PATH={};%PATH%\"\n",
+            paths.replace('%', "%%")
+        ));
     }
 
     // Export VX-specific environment variables
@@ -360,11 +426,15 @@ fn generate_batch_export(path_entries: &[String], env_vars: &HashMap<String, Str
         if key == "PATH" {
             continue; // Already handled
         }
-        output.push_str(&format!("@set \"{}={}\"\n", key, value));
+        output.push_str(&format!("@set \"{}={}\"\n", key, value.replace('%', "%%")));
     }
 
     // Update prompt
-    if !project_name.is_empty() {
+    if !project_name.is_empty()
+        && project_name
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-".contains(c))
+    {
         output.push_str(&format!(
             "\n@REM Update prompt\n@set \"PROMPT=({}[vx]) $P$G\"\n",
             project_name
@@ -382,33 +452,62 @@ fn generate_github_actions_export(
     path_entries: &[String],
     env_vars: &HashMap<String, String>,
 ) -> String {
-    let mut output = String::new();
-
-    // For GitHub Actions, we output in a format that can be appended to GITHUB_ENV and GITHUB_PATH
-    // The caller should redirect this appropriately
-
-    // PATH entries (one per line for GITHUB_PATH)
-    output.push_str("# Add the following to GITHUB_PATH:\n");
+    let mut output = String::from("# VX GitHub Actions environment activation\n");
     for path in path_entries {
-        output.push_str(&format!("# {}\n", path));
+        output.push_str(&format!(
+            "printf '%s\\n' {} >> \"$GITHUB_PATH\"\n",
+            quote_arg(path)
+        ));
     }
-
-    // Generate shell commands that work in GitHub Actions
-    output.push_str("\n# Shell commands to set environment:\n");
     if !path_entries.is_empty() {
-        for path in path_entries {
-            output.push_str(&format!("echo \"{}\" >> $GITHUB_PATH\n", path));
-        }
-        // Also export for current step
-        let paths = path_entries.join(":");
-        output.push_str(&format!("export PATH=\"{}:$PATH\"\n", paths));
+        output.push_str(&format!(
+            "export PATH={}:\"$PATH\"\n",
+            quote_arg(&path_entries.join(":"))
+        ));
     }
-
-    // Environment variables
     for (key, value) in env_vars {
-        output.push_str(&format!("echo \"{}={}\" >> $GITHUB_ENV\n", key, value));
-        output.push_str(&format!("export {}=\"{}\"\n", key, value));
+        let record = if value.contains(['\r', '\n']) {
+            let mut delimiter = "VX_ENV_EOF".to_owned();
+            while value.split(['\r', '\n']).any(|line| line == delimiter) {
+                delimiter.push('_');
+            }
+            format!("{key}<<{delimiter}\n{value}\n{delimiter}")
+        } else {
+            format!("{key}={value}")
+        };
+        output.push_str(&format!(
+            "printf '%s\\n' {} >> \"$GITHUB_ENV\"\n",
+            quote_arg(&record)
+        ));
+        output.push_str(&format!("export {}={}\n", key, quote_arg(value)));
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_rejects_unrepresentable_names_and_batch_values() {
+        let invalid_name = HashMap::from([("MY VAR".to_owned(), "value".to_owned())]);
+        assert!(validate_exports(ExportFormat::Shell, &[], &invalid_name).is_err());
+        for value in ["two\nlines", "two\rlines", "a\"b", "!flag!"] {
+            let vars = HashMap::from([("TOOL".to_owned(), value.to_owned())]);
+            assert!(validate_exports(ExportFormat::Batch, &[], &vars).is_err());
+        }
+        let vars = HashMap::from([("TOOL".to_owned(), "%PATH%".to_owned())]);
+        assert!(generate_batch_export(&[], &vars).contains("TOOL=%%PATH%%"));
     }
 
-    output
+    #[test]
+    fn github_export_keeps_multiline_values_in_one_record() {
+        let value = "first\nVX_ENV_EOF\nsecond";
+        let vars = HashMap::from([("PACKAGE".to_owned(), value.to_owned())]);
+        let script = generate_github_actions_export(&[], &vars);
+        assert!(script.contains("PACKAGE<<VX_ENV_EOF_\nfirst\nVX_ENV_EOF\nsecond\nVX_ENV_EOF_"));
+        assert!(
+            validate_exports(ExportFormat::GithubActions, &["a\nb".to_owned()], &vars).is_err()
+        );
+    }
 }

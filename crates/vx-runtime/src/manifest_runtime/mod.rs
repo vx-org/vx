@@ -27,7 +27,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(windows)]
+#[cfg(any(windows, feature = "rez-bundles"))]
 use anyhow::Context;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -399,6 +399,56 @@ impl RezBundleRequest {
     }
 }
 
+/// Activate the selected bundle repositories in a single SDK solve, using the
+/// caller's filtered environment as the parent. Paths must be rooted in the
+/// corresponding installed repositories before calling this function.
+pub async fn activate_rez_bundles(
+    bundles: &[RezBundleRequest],
+    parent: HashMap<String, String>,
+) -> Result<HashMap<String, String>> {
+    let Some(target) = bundles.first() else {
+        return Ok(parent);
+    };
+    #[cfg(not(feature = "rez-bundles"))]
+    {
+        let _ = target;
+        anyhow::bail!("Rez bundle activation requires the vx-runtime `rez-bundles` feature");
+    }
+    #[cfg(feature = "rez-bundles")]
+    {
+        let mut requirements = Vec::new();
+        let mut repositories = Vec::new();
+        for bundle in bundles {
+            anyhow::ensure!(
+                bundle.bundle_schema_version == 1,
+                "unsupported Rez bundle schema version: {}",
+                bundle.bundle_schema_version
+            );
+            anyhow::ensure!(
+                bundle.platform == target.platform && bundle.architecture == target.architecture,
+                "project Rez bundles require different target platforms"
+            );
+            if !repositories.contains(&bundle.repository) {
+                repositories.push(bundle.repository.clone());
+            }
+            for requirement in &bundle.requirements {
+                if !requirements.contains(requirement) {
+                    requirements.push(requirement.clone());
+                }
+            }
+        }
+        let request = vx_rez_adapter::ResolveRequest::new(requirements)
+            .package_paths(repositories)
+            .target(&target.platform, &target.architecture)
+            .parent_environment(parent);
+        let resolved = vx_rez_adapter::RezAdapter::new()
+            .resolve_env_async(&request)
+            .await
+            .context("Rez bundle activation failed")?;
+        Ok(resolved.environment.into_iter().collect())
+    }
+}
+
 /// Async provider bridge for optional Rez bundle activation.
 pub type RezBundleFn = Arc<
     dyn Fn(
@@ -415,10 +465,9 @@ pub type RezBundleFn = Arc<
 /// must be found through that environment rather than the ambient process
 /// `PATH`. A program that is already absolute is accepted as-is after it is
 /// confirmed to exist, which keeps provider-declared payload paths working.
-#[cfg(feature = "rez-bundles")]
 fn resolve_on_environment_path(
     program: &Path,
-    environment: &std::collections::BTreeMap<String, String>,
+    environment: &HashMap<String, String>,
 ) -> Option<PathBuf> {
     if program.is_absolute() {
         return program.is_file().then(|| program.to_path_buf());
@@ -1207,71 +1256,64 @@ impl Runtime for ManifestDrivenRuntime {
         self.bundled_with.is_none()
     }
 
+    async fn installed_rez_bundle(
+        &self,
+        version: &str,
+        context: &RuntimeContext,
+    ) -> Result<Option<RezBundleRequest>> {
+        let Some(descriptor) = &self.rez_bundle_fn else {
+            return Ok(None);
+        };
+        if !context.paths.runtime_store_dir(self.store_name()).is_dir() {
+            return Ok(None);
+        }
+        let Some(installed) = self.resolve_installed_version(version, context).await? else {
+            return Ok(None);
+        };
+        let Some(mut request) = descriptor(installed.clone()).await? else {
+            return Ok(None);
+        };
+        request.repository = context
+            .paths
+            .version_store_dir(self.store_name(), &installed)
+            .join(request.repository);
+        Ok(Some(request))
+    }
+
     async fn prepare_execution(
         &self,
         version: &str,
         ctx: &crate::ExecutionContext,
     ) -> Result<crate::ExecutionPrep> {
         if let Some(ref rez_bundle_fn) = self.rez_bundle_fn
-            && let Some(request) = rez_bundle_fn(version.to_string()).await?
+            && let Some(mut request) = rez_bundle_fn(version.to_string()).await?
         {
-            #[cfg(not(feature = "rez-bundles"))]
-            {
-                let _ = (&request, ctx);
-                return Err(anyhow::anyhow!(
-                    "Rez bundle activation requires the vx-runtime `rez-bundles` feature"
-                ));
+            if !request.repository.is_absolute() {
+                request.repository = vx_paths::VxPaths::new()
+                    .map_err(|error| anyhow::anyhow!("failed to resolve vx paths: {error}"))?
+                    .version_store_dir(self.store_name(), version)
+                    .join(&request.repository);
             }
-
-            #[cfg(feature = "rez-bundles")]
-            {
-                if request.bundle_schema_version != 1 {
-                    return Err(anyhow::anyhow!(
-                        "unsupported Rez bundle schema version: {}",
-                        request.bundle_schema_version
-                    ));
-                }
-
-                let repository = if request.repository.is_absolute() {
-                    request.repository.clone()
-                } else {
-                    let paths = vx_paths::VxPaths::new()
-                        .map_err(|error| anyhow::anyhow!("failed to resolve vx paths: {error}"))?;
-                    paths
-                        .version_store_dir(self.store_name(), version)
-                        .join(&request.repository)
-                };
-                let resolve_request = vx_rez_adapter::ResolveRequest::new(
-                    request.requirements.iter().map(String::as_str),
-                )
-                .package_paths([repository])
-                .target(&request.platform, &request.architecture)
-                .parent_environment(ctx.env.clone());
-                let resolved = vx_rez_adapter::RezAdapter::new()
-                    .resolve_env_async(&resolve_request)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("Rez bundle activation failed: {error}"))?;
-                let executable =
-                    resolve_on_environment_path(&request.program, &resolved.environment)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Rez bundle program was not found: {}",
-                                request.program.display()
-                            )
-                        })?;
-
-                return Ok(crate::ExecutionPrep {
-                    executable_override: Some(executable),
-                    env_vars: resolved.environment.into_iter().collect(),
-                    command_prefix: self.command_prefix.clone(),
-                    proxy_ready: true,
-                    message: Some(format!(
-                        "Using {} {} from an immutable Rez bundle",
-                        self.name, version
-                    )),
-                    ..Default::default()
-                });
-            }
+            let environment =
+                activate_rez_bundles(std::slice::from_ref(&request), ctx.env.clone()).await?;
+            let executable = resolve_on_environment_path(&request.program, &environment)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Rez bundle program was not found: {}",
+                        request.program.display()
+                    )
+                })?;
+            return Ok(crate::ExecutionPrep {
+                executable_override: Some(executable),
+                env_vars: environment,
+                command_prefix: self.command_prefix.clone(),
+                proxy_ready: true,
+                message: Some(format!(
+                    "Using {} {} from an immutable Rez bundle",
+                    self.name, version
+                )),
+                ..Default::default()
+            });
         }
 
         if let Some(ref parent) = self.bundled_with {
