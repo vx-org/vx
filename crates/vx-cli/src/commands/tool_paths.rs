@@ -34,9 +34,17 @@ pub async fn installed_rez_bundles(
     ordered.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     let mut bundles = Vec::new();
     for spec in ordered {
-        if let Some(runtime) = registry.get_runtime(&spec.name)
-            && let Some(bundle) = runtime.installed_rez_bundle(&spec.version, context).await?
-        {
+        let Some(runtime) = registry.get_runtime(&spec.name) else {
+            continue;
+        };
+        // Use the project resolver for partial and wildcard pins just as dev
+        // does for provider hooks. Only activate an exact installed directory.
+        let version = global_registry()
+            .await
+            .get(runtime.store_name())
+            .and_then(|handle| handle.resolve_installed_version(&spec.version).ok())
+            .unwrap_or_else(|| spec.version.clone());
+        if let Some(bundle) = runtime.installed_rez_bundle(&version, context).await? {
             bundles.push(bundle);
         }
     }
