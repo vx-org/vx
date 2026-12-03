@@ -1264,19 +1264,14 @@ impl Runtime for ManifestDrivenRuntime {
         let Some(descriptor) = &self.rez_bundle_fn else {
             return Ok(None);
         };
-        if !context.paths.runtime_store_dir(self.store_name()).is_dir() {
+        let store = context.paths.version_store_dir(self.store_name(), version);
+        if !store.is_dir() {
             return Ok(None);
         }
-        let Some(installed) = self.resolve_installed_version(version, context).await? else {
+        let Some(mut request) = descriptor(version.to_owned()).await? else {
             return Ok(None);
         };
-        let Some(mut request) = descriptor(installed.clone()).await? else {
-            return Ok(None);
-        };
-        request.repository = context
-            .paths
-            .version_store_dir(self.store_name(), &installed)
-            .join(request.repository);
+        request.repository = store.join(request.repository);
         Ok(Some(request))
     }
 

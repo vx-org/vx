@@ -259,7 +259,7 @@ pub trait Runtime: Send + Sync {
         self.name()
     }
 
-    /// Return the locally installed Rez repository selected by a project version.
+    /// Return the locally installed Rez repository for an exact, resolved project version.
     async fn installed_rez_bundle(
         &self,
         _version: &str,
