@@ -251,6 +251,11 @@ pub async fn execute_runtime_with_options(
         ResolverConfig::default()
     })
     .with_resolution_cache_mode(opts.cache_mode);
+    let config = if matches!(opts.cache_mode, CacheMode::Offline) {
+        config.without_auto_install()
+    } else {
+        config
+    };
 
     // Determine whether compact output filtering should be active.
     // Activation requires BOTH:

@@ -507,6 +507,13 @@ impl<'a> ResolveStage<'a> {
                 });
         }
 
+        if matches!(
+            self.config.resolution_cache_mode,
+            vx_runtime::CacheMode::Offline
+        ) {
+            return Ok(None);
+        }
+
         runtime
             .resolve_version("latest", runtime_context)
             .await
