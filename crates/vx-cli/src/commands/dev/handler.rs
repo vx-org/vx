@@ -7,7 +7,7 @@ use super::shell::spawn_dev_shell;
 use super::tools::get_registry;
 use crate::commands::common::load_config_view_cwd;
 use crate::commands::setup::ConfigView;
-use crate::commands::tool_paths::build_runtime_spec;
+use crate::commands::tool_paths::{build_runtime_spec, installed_rez_bundles};
 use crate::ui::UI;
 use anyhow::{Context, Result};
 use colored::*;
@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::process::Command;
 use vx_env::ToolEnvironment;
+use vx_runtime::manifest_runtime::activate_rez_bundles;
 use vx_starlark::handle::global_registry;
 use vx_starlark::provider::{EnvOp, apply_env_ops};
 
@@ -416,6 +417,8 @@ async fn build_dev_environment(
         tool_specs.push(build_runtime_spec(&registry, &context, tool_name, version).await);
     }
 
+    let bundles = installed_rez_bundles(&registry, &context, &tool_specs).await?;
+
     // Inject system-PATH deps (discovered in Phase 1) into env_vars PATH
     // so vx-env can include them when building the final PATH.
     let system_paths = env_vars.remove("_VX_SYSTEM_PATHS");
@@ -444,6 +447,8 @@ async fn build_dev_environment(
         };
         env_result.insert("PATH".to_string(), new_path);
     }
+
+    env_result = activate_rez_bundles(&bundles, env_result).await?;
 
     // Set VX_DEV environment variable to indicate we're in a dev shell.
     // VX_DEV_DEPTH records how deep the *new* shell is, so a nested `vx dev`
@@ -538,33 +543,27 @@ pub fn build_script_environment(config: &ConfigView) -> Result<HashMap<String, S
                 .expect("Failed to build local Tokio runtime for build_script_environment")
         });
 
-    // Register the Starlark provider handles and build one RuntimeSpec per tool.
-    let build_specs = async {
+    let build_environment = async {
         ensure_starlark_handles().await;
-
-        let mut tool_specs = Vec::with_capacity(config.tools.len());
-        for (tool_name, version) in &config.tools {
-            tool_specs.push(build_runtime_spec(&registry, &context, tool_name, version).await);
+        let mut specs = Vec::with_capacity(config.tools.len());
+        for (name, version) in &config.tools {
+            specs.push(build_runtime_spec(&registry, &context, name, version).await);
         }
-        tool_specs
+        let bundles = installed_rez_bundles(&registry, &context, &specs).await?;
+        let mut builder = ToolEnvironment::new()
+            .tools_from_specs(specs)
+            .env_vars(&env_vars)
+            .isolation(config.isolation);
+        if config.isolation && !config.passenv.is_empty() {
+            builder = builder.passenv(config.passenv.clone());
+        }
+        activate_rez_bundles(&bundles, builder.build()?).await
     };
-
-    let tool_specs = if let Some(ref rt) = local_rt {
-        // No active Tokio runtime — use our temporary one.
-        rt.block_on(build_specs)
+    if let Some(rt) = local_rt {
+        rt.block_on(build_environment)
     } else {
-        // Inside an active Tokio runtime — block the thread.
-        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(build_specs))
-    };
-
-    let mut builder = ToolEnvironment::new()
-        .tools_from_specs(tool_specs)
-        .env_vars(&env_vars)
-        .isolation(config.isolation);
-
-    if config.isolation && !config.passenv.is_empty() {
-        builder = builder.passenv(config.passenv.clone());
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(build_environment)
+        })
     }
-
-    builder.build()
 }
