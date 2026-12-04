@@ -338,3 +338,20 @@ async fn test_sfx_rejects_existing_symlink_ancestor() {
     assert!(error.to_string().contains("Symlink"), "{error}");
     assert!(!outside.join("escaped.exe").exists());
 }
+
+#[tokio::test]
+async fn failed_extraction_evicts_the_cached_archive() {
+    let temp = tempdir().unwrap();
+    let cache_dir = temp.path().join("cache");
+    let installer = RealInstaller::with_download_cache(cache_dir.clone());
+    let (url, server) = serve(b"invalid archive".to_vec(), "package.zip");
+    let result = installer
+        .download_and_extract(&url, &temp.path().join("output"))
+        .await;
+    server.join().unwrap();
+    assert!(result.is_err());
+    assert!(matches!(
+        vx_cache::DownloadCache::new(cache_dir).lookup(&url),
+        vx_cache::CacheLookupResult::Miss
+    ));
+}

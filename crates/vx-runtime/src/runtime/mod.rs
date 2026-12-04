@@ -259,6 +259,15 @@ pub trait Runtime: Send + Sync {
         self.name()
     }
 
+    /// Return the locally installed Rez repository for an exact, resolved project version.
+    async fn installed_rez_bundle(
+        &self,
+        _version: &str,
+        _context: &RuntimeContext,
+    ) -> Result<Option<crate::RezBundleRequest>> {
+        Ok(None)
+    }
+
     /// Resolve a version specification to an actual installed version
     ///
     /// This method handles version resolution including:

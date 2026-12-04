@@ -810,6 +810,9 @@ jobs:
         with:
           shared-key: provider-static
 
+      - name: Check provider migration inventory
+        run: python3 -m unittest scripts.tests.test_rez_provider_inventory
+
       - name: Run provider static checks
         shell: bash
         run: cargo test -p vx-starlark --test lint_all_providers_test -- --nocapture

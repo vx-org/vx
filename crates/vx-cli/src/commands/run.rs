@@ -20,7 +20,7 @@ use crate::commands::setup::ConfigView;
 use crate::ui::UI;
 use vx_args::Interpolator;
 use vx_config::ScriptConfig;
-use vx_env::execute_with_env;
+use vx_env::execute_in_environment;
 
 /// Handle the run command - execute a script from vx.toml
 ///
@@ -197,7 +197,7 @@ pub async fn handle(
     }
 
     // Execute the script with the proper environment
-    let status = execute_with_env(&full_cmd, &env_vars)?;
+    let status = execute_in_environment(&full_cmd, &env_vars)?;
 
     if !status.success() {
         // Use exit_code_from_status to handle Ctrl+C gracefully
@@ -433,7 +433,7 @@ async fn execute_dependencies(
             })?;
         }
 
-        let status = execute_with_env(&cmd, &dep_env)?;
+        let status = execute_in_environment(&cmd, &dep_env)?;
 
         // Restore cwd
         if let Some(dir) = saved_dir {
