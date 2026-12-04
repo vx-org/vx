@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.9.40](https://github.com/vx-org/vx/compare/v0.9.39...v0.9.40) (2026-12-04)
+
+
+### Features
+
+* validate trusted pull request deliveries ([#1238](https://github.com/vx-org/vx/issues/1238)) ([34dbb21](https://github.com/vx-org/vx/commit/34dbb21dea07ae7efa687aea57f2202812484010))
+
+
+### Bug Fixes
+
+* **rust:** stream the 7z SFX payload instead of copying it to a temp file ([f0e60c9](https://github.com/vx-org/vx/commit/f0e60c919058c542c485f30a52c8acf811e7c491))
+* verify setup action version ([#1239](https://github.com/vx-org/vx/issues/1239)) ([9c10e2a](https://github.com/vx-org/vx/commit/9c10e2acae37933ab351e71b11999ac1fa5457ab))
+
 ## [0.9.39](https://github.com/vx-org/vx/compare/v0.9.38...v0.9.39) (2026-12-02)
 
 
