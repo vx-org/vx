@@ -20,6 +20,12 @@ use crate::{InstallResult, Runtime, RuntimeContext, platform::Platform};
 use super::ManifestDrivenRuntime;
 use super::types::InstallStrategy;
 
+/// Marker written only after every install step succeeded (download, Rez
+/// payload restore, receipt). Staging recovery promotes a directory only when
+/// this marker is present, so a partially extracted tree is never mistaken
+/// for a complete install.
+const INSTALL_COMPLETE_MARKER: &str = ".vx-install-complete";
+
 impl ManifestDrivenRuntime {
     /// Install the runtime using the best available strategy.
     ///
@@ -145,15 +151,31 @@ impl ManifestDrivenRuntime {
         // Recover a fully staged install if a previous run crashed after
         // removing the old directory but before committing the staging one;
         // otherwise discard a stale, incomplete staging directory.
+        // Only the completion marker, written after every install step, may
+        // authorize recovery. Finding just an executable (or even a receipt)
+        // is not enough: an interrupted extraction can leave those behind
+        // while later files are still missing, and promoting it would skip a
+        // fresh install.
         let staged_is_complete = ctx.fs.is_dir(&staging_root)
-            && layout_hint
-                .map(|layout| self.layout_executable_exists(&staging_root, layout, ctx))
-                .unwrap_or_else(|| {
-                    ctx.fs.exists(
-                        &staging_root.join(vx_paths::with_executable_extension(&self.executable)),
-                    )
-                });
-        if !ctx.fs.exists(install_path) && staged_is_complete {
+            && ctx.fs.is_file(&staging_root.join(INSTALL_COMPLETE_MARKER));
+        if staged_is_complete {
+            // The staged tree is the authoritative complete install: it was
+            // built from the original directory before any removal plus the
+            // freshly downloaded portable payload. Always prefer it over a
+            // leftover install directory, which may be partial (e.g. a prior
+            // removal failed after deleting some Rez packages). If removing
+            // the leftover fails, keep the staged tree intact for a retry.
+            if ctx.fs.exists(install_path) {
+                ctx.fs
+                    .remove_dir_all(install_path)
+                    .with_context(|| {
+                        format!(
+                            "Failed to remove partial install at {}; complete staged install preserved at {} for retry",
+                            install_path.display(),
+                            staging_root.display()
+                        )
+                    })?;
+            }
             std::fs::rename(&staging_root, install_path)?;
         } else if ctx.fs.exists(&staging_root) {
             ctx.fs.remove_dir_all(&staging_root)?;
@@ -206,16 +228,35 @@ impl ManifestDrivenRuntime {
                     )
                 })?;
             }
-            self.write_artifact_receipt(&staging_root, layout_hint, &source, ctx)
+            self.write_artifact_receipt(&staging_root, layout_hint, &source, ctx)?;
+            // The marker is written last, after every step succeeded. Only a
+            // tree with this marker is eligible for staging recovery.
+            ctx.fs
+                .write(&staging_root.join(INSTALL_COMPLETE_MARKER), "1")
         })();
         if let Err(error) = staged {
             let _ = ctx.fs.remove_dir_all(&staging_root);
             return Err(error);
         }
 
-        // Commit only the fully built install.
-        if ctx.fs.exists(install_path) {
-            ctx.fs.remove_dir_all(install_path)?;
+        // Commit only the fully built install. If removing the old directory
+        // fails partway through, keep the complete staged tree (with its
+        // marker) so a retry can promote it instead of rebuilding from a
+        // partially deleted original and permanently losing Rez packages.
+        if ctx.fs.exists(install_path)
+            && let Err(error) = ctx.fs.remove_dir_all(install_path)
+        {
+            warn!(
+                %error,
+                "Failed to remove old install directory; keeping the complete staged install for retry"
+            );
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to remove old install directory at {}; staged install preserved at {} for retry",
+                    install_path.display(),
+                    staging_root.display()
+                )
+            });
         }
         std::fs::rename(&staging_root, install_path).with_context(|| {
             format!(

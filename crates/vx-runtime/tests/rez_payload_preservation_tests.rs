@@ -162,6 +162,8 @@ struct FailingCopyFileSystem {
     inner: RealFileSystem,
     fail_copy: AtomicBool,
     fail_read_dir: Mutex<Option<std::path::PathBuf>>,
+    fail_remove_dir: Mutex<Option<std::path::PathBuf>>,
+    remove_partial_delete: AtomicBool,
 }
 
 impl FailingCopyFileSystem {
@@ -170,6 +172,8 @@ impl FailingCopyFileSystem {
             inner: RealFileSystem::new(),
             fail_copy: AtomicBool::new(false),
             fail_read_dir: Mutex::new(None),
+            fail_remove_dir: Mutex::new(None),
+            remove_partial_delete: AtomicBool::new(false),
         }
     }
 }
@@ -192,6 +196,22 @@ impl FileSystem for FailingCopyFileSystem {
     }
 
     fn remove_dir_all(&self, path: &Path) -> Result<()> {
+        if let Some(failing) = self.fail_remove_dir.lock().unwrap().as_deref()
+            && path == failing
+        {
+            if self.remove_partial_delete.load(Ordering::SeqCst) {
+                // Delete one Rez package before failing, leaving a partial
+                // old tree behind at the real install path.
+                let child = std::fs::read_dir(path)
+                    .ok()
+                    .and_then(|mut entries| entries.next())
+                    .map(|entry| entry.unwrap().path());
+                if let Some(child) = child {
+                    let _ = std::fs::remove_dir_all(&child);
+                }
+            }
+            bail!("simulated remove_dir_all failure: {}", path.display());
+        }
         self.inner.remove_dir_all(path)
     }
 
@@ -409,5 +429,148 @@ async fn failed_restore_retry_commits_complete_install_with_rez_bundle() -> Resu
             .is_file()
     );
     assert!(install_path.join(".vx-artifact.json").is_file());
+    Ok(())
+}
+
+/// The staged tree is authoritative: if removing the old install directory
+/// fails partway through (after deleting a Rez package) but leaves a complete
+/// staged tree, a retry must promote the staged tree and restore all original
+/// packages. It must not discard the staged tree just because the old
+/// directory still exists.
+#[tokio::test]
+async fn partial_old_tree_removal_retry_keeps_all_rez_bundle_packages() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let fs = Arc::new(FailingCopyFileSystem::new());
+    let ctx = RuntimeContext::new(
+        Arc::new(RealPathProvider::with_base_dir(temp.path())),
+        Arc::new(NoopHttpClient),
+        fs.clone(),
+        Arc::new(PortableInstaller),
+    );
+    let runtime = ManifestDrivenRuntime::new("python", "python", ProviderSource::BuiltIn)
+        .with_download_url(|_, _| {
+            Box::pin(async {
+                Ok(Some(
+                    "https://example.invalid/python-3.7.9.tar.zst".to_string(),
+                ))
+            })
+        })
+        .with_install_layout(|_| Box::pin(async { Ok(Some(layout())) }));
+
+    let install_path = ctx.paths.version_store_dir("python", VERSION);
+    let rez_package = install_path.join("python/3.7.9/package.py");
+    let platform_package = install_path.join("platform/windows/package.py");
+    std::fs::create_dir_all(rez_package.parent().unwrap())?;
+    std::fs::create_dir_all(platform_package.parent().unwrap())?;
+    std::fs::write(&rez_package, b"python package")?;
+    std::fs::write(&platform_package, b"platform package")?;
+
+    let staging_root = install_path
+        .parent()
+        .and_then(|runtime_store| runtime_store.parent())
+        .unwrap()
+        .join(format!(".vx-install-stage-python-{VERSION}"));
+
+    // First attempt: the old directory removal fails after deleting one
+    // Rez package. The complete staged tree (both Rez packages) is preserved.
+    *fs.fail_remove_dir.lock().unwrap() = Some(install_path.clone());
+    fs.remove_partial_delete.store(true, Ordering::SeqCst);
+    runtime
+        .install(VERSION, &ctx)
+        .await
+        .expect_err("first attempt fails during old directory removal");
+    assert!(
+        staging_root.is_dir(),
+        "complete staged install must be preserved for retry"
+    );
+    assert!(
+        staging_root.join(".vx-install-complete").is_file(),
+        "staged install must carry its completion marker"
+    );
+
+    // Retry with the fault cleared: the staged tree is promoted, restoring
+    // every original Rez package even though the old tree was partially
+    // deleted during the first attempt.
+    *fs.fail_remove_dir.lock().unwrap() = None;
+    fs.remove_partial_delete.store(false, Ordering::SeqCst);
+    let result = runtime
+        .install(VERSION, &ctx)
+        .await
+        .expect("retry promotes the complete staged install");
+    assert!(result.success);
+
+    assert_eq!(
+        std::fs::read_to_string(&rez_package).unwrap(),
+        "python package"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&platform_package).unwrap(),
+        "platform package"
+    );
+    assert!(
+        install_path
+            .join("bin")
+            .join(portable_executable())
+            .is_file()
+    );
+    Ok(())
+}
+
+/// For a direct-download layout with no digest, an interrupted extraction may
+/// already have produced the executable. A retry must not promote that
+/// truncated tree; it must perform a fresh install and only accept a tree
+/// written with the completion marker.
+#[tokio::test]
+async fn interrupted_first_extraction_retry_performs_fresh_install() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+
+    let ctx = RuntimeContext::new(
+        Arc::new(RealPathProvider::with_base_dir(temp.path())),
+        Arc::new(NoopHttpClient),
+        Arc::new(RealFileSystem::new()),
+        Arc::new(PortableInstaller),
+    );
+    let runtime = ManifestDrivenRuntime::new("python", "python", ProviderSource::BuiltIn)
+        .with_download_url(|_, _| {
+            Box::pin(async {
+                Ok(Some(
+                    "https://example.invalid/python-3.7.9.tar.zst".to_string(),
+                ))
+            })
+        })
+        .with_install_layout(|_| Box::pin(async { Ok(Some(layout())) }));
+
+    let install_path = ctx.paths.version_store_dir("python", VERSION);
+    let staging_root = install_path
+        .parent()
+        .and_then(|runtime_store| runtime_store.parent())
+        .unwrap()
+        .join(format!(".vx-install-stage-python-{VERSION}"));
+
+    // Simulate the aftermath of a crash during a first extraction on a layout
+    // without a digest: the executable already exists in staging, but later
+    // files are missing and no completion marker was written. Recovery must
+    // not promote this tree just because the executable is present.
+    std::fs::create_dir_all(staging_root.join("bin"))?;
+    std::fs::write(
+        staging_root.join("bin").join(portable_executable()),
+        b"truncated python",
+    )?;
+    assert!(!staging_root.join(".vx-install-complete").is_file());
+
+    // The next install discards the incomplete staging tree and performs a
+    // fresh, complete install.
+    let result = runtime
+        .install(VERSION, &ctx)
+        .await
+        .expect("retry performs a fresh install");
+    assert!(result.success);
+    assert!(
+        install_path
+            .join("bin")
+            .join(portable_executable())
+            .is_file()
+    );
+    assert!(install_path.join(".vx-install-complete").is_file());
     Ok(())
 }
