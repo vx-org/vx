@@ -150,7 +150,11 @@ jobs:
             fi
           fi
 
-          CHANGED=$(git diff --name-only "$BASE" HEAD)
+          # --no-renames is required: with rename detection on, moving an audit
+          # input (e.g. .cargo/audit.toml -> docs/audit.toml) reports only the
+          # destination, so the old path never matches the audit pattern and the
+          # gate can be skipped while CI Success still reports green.
+          CHANGED=$(git diff --name-only --no-renames "$BASE" HEAD)
 
           CHANGED_COUNT=$(printf '%s' "$CHANGED" | grep -c . || true)
 
@@ -1323,7 +1327,18 @@ jobs:
             check_job "test-installer-extended-formats" "${{ needs.test-installer-extended-formats.result }}"
           fi
           check_job "provider-static" "${{ needs.provider-static.result }}"
-          check_job "security-audit" "${{ needs.security-audit.result }}"
+
+          # An audit input changed, so the gate was required to run. If change
+          # detection missed it (e.g. a rename) and the job was skipped, that is
+          # the false-green this gate exists to prevent: fail instead of
+          # accepting "skipped" as a pass. A cancelled audit never ran either.
+          if [[ "${{ needs.detect-changes.outputs.audit }}" == "true" &&
+                "${{ needs.security-audit.result }}" != "success" ]]; then
+            echo "- ❌ security-audit (required by audit input change but ${{ needs.security-audit.result }})" >> $GITHUB_STEP_SUMMARY
+            failed=1
+          else
+            check_job "security-audit" "${{ needs.security-audit.result }}"
+          fi
 
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### Conditional Jobs" >> $GITHUB_STEP_SUMMARY

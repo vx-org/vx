@@ -82,8 +82,11 @@ class SecurityAuditWorkflowTests(unittest.TestCase):
             original = b"# committed lock fixture\nversion = 4\n"
             lock.write_bytes(original)
             stub = root / "vx"
-            stub.write_text("#!/bin/sh\nprintf '%s\\n' \"$*\" > args.txt\n"
-                            'exit "$AUDIT_STATUS"\n', encoding="utf-8")
+            # newline="\n" keeps the shebang LF-terminated on Windows too;
+            # a CRLF shebang makes /bin/sh fail with a bad interpreter.
+            with stub.open("w", encoding="utf-8", newline="\n") as handle:
+                handle.write("#!/bin/sh\nprintf '%s\\n' \"$*\" > args.txt\n"
+                             'exit "$AUDIT_STATUS"\n')
             stub.chmod(0o755)
             for status in (0, 1, 2, 101):
                 with self.subTest(status=status):
@@ -135,6 +138,39 @@ class SecurityAuditWorkflowTests(unittest.TestCase):
         self.assertIn("      audit: ${{ steps.filter.outputs.audit }}\n", CI)
         self.assertIn("steps.filter.outputs.audit", CI)
 
+    def test_change_detection_disables_rename_detection(self) -> None:
+        # With rename detection on, moving .cargo/audit.toml reports only the new
+        # path, so the deleted old path never matches the audit filter.
+        self.assertRegex(CI, r'git diff --name-only --no-renames "\$BASE" HEAD')
+
+    def test_rename_of_audit_input_is_detected(self) -> None:
+        audit_pattern = filter_pattern("audit")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "a@b.c"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True, capture_output=True)
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "audit.toml").write_text("x\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=root, check=True, capture_output=True)
+            (root / "docs").mkdir()
+            subprocess.run(["git", "mv", ".cargo/audit.toml", "docs/audit.toml"],
+                           cwd=root, check=True, capture_output=True)
+
+            def diff(*extra: str) -> str:
+                return subprocess.run(
+                    ["git", "diff", "--name-only", *extra, "HEAD"],
+                    cwd=root, check=True, capture_output=True, text=True,
+                ).stdout
+
+            # Default behaviour reports only the destination -> audit would be
+            # skipped. This is the false-green the workflow must not reproduce.
+            self.assertFalse(check_pattern(audit_pattern, diff()))
+            # The workflow disables rename detection, exposing the deleted path.
+            self.assertIn(".cargo/audit.toml", diff("--no-renames"))
+            self.assertTrue(check_pattern(audit_pattern, diff("--no-renames")))
+
     def test_failed_or_cancelled_audit_fails_ci_success(self) -> None:
         gate = job_body(CI, "ci-success")
         self.assertIn("      - security-audit\n", gate)
@@ -143,14 +179,39 @@ class SecurityAuditWorkflowTests(unittest.TestCase):
         for status in ("success", "failure", "cancelled"):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
                 values = {"needs.security-audit.result": status,
+                          "needs.detect-changes.outputs.audit": "false",
                           "needs.detect-changes.outputs.should_test": "true"}
                 substituted = re.sub(r"\$\{\{\s*(.*?)\s*\}\}",
                                      lambda match: values.get(match.group(1), "success"), script)
                 result = subprocess.run(
-                    ["bash", "-e", "-c", substituted], check=False, capture_output=True, text=True,
+                    ["bash", "-e", "-s"], input=substituted.replace("\r\n", "\n"), check=False,
+                    capture_output=True, text=True,
                     env={**os.environ, "GITHUB_STEP_SUMMARY": str(Path(directory) / "summary")},
                 )
                 self.assertEqual(result.returncode == 0, status == "success", result.stderr)
+
+    def test_skipped_audit_fails_when_audit_input_changed(self) -> None:
+        # If change detection misses an audit input (e.g. a rename) and the
+        # security-audit job is skipped or cancelled, the aggregate gate must
+        # still go red. Assert the guard structurally: it must compare both the
+        # audit flag and the job result, set failed=1, and only accept success.
+        gate = job_body(CI, "ci-success")
+        script = textwrap.dedent(gate.split("        run: |\n", 1)[1])
+
+        guard = re.search(
+            r'if \[\[ "\$\{\{ needs\.detect-changes\.outputs\.audit \}\}" == "true" &&\s*\n'
+            r'\s*"\$\{\{ needs\.security-audit\.result \}\}" != "success" \]\]; then\n'
+            r'(.*?)\n\s*else',
+            script, re.DOTALL,
+        )
+        self.assertIsNotNone(guard,
+                             "ci-success must fail when an audit input changed but the audit job did not succeed")
+        self.assertIn("failed=1", guard.group(1))
+        self.assertIn("security-audit", guard.group(1))
+        # In all results other than success (skipped/cancelled/failure) the
+        # condition `!= "success"` holds, so failed=1 is set. On success it does
+        # not hold and the normal check_job path is used instead.
+        self.assertIn('check_job "security-audit" "${{ needs.security-audit.result }}"', script)
 
 
 if __name__ == "__main__":
