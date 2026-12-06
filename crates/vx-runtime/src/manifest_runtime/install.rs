@@ -77,8 +77,10 @@ impl ManifestDrivenRuntime {
                     ctx.fs.remove_dir_all(&install_path)?;
                 }
 
-                self.download_layout_sources(&url, &install_path, Some(layout), ctx)
+                let source = self
+                    .download_layout_sources(&url, &install_path, Some(layout), ctx)
                     .await?;
+                self.write_artifact_receipt(&install_path, Some(layout), &source, ctx)?;
 
                 let exe_path = self.resolve_exe_path_from_layout(&install_path, layout);
                 return Ok(InstallResult::success(
@@ -118,6 +120,45 @@ impl ManifestDrivenRuntime {
     ) -> Result<InstallResult> {
         info!("Installing {} via direct download from {}", self.name, url);
 
+        // A published Rez bundle and a portable build can share one store
+        // directory. Build the complete install in a staging directory and
+        // commit it with a single rename: if the portable download or a Rez
+        // payload copy fails, the original directory (including its Rez
+        // packages) is untouched and a retry starts from a clean state. No
+        // partial install or portable receipt is ever published at the real
+        // install path.
+        // Keep the staging directory out of the version store itself:
+        // `is_installed("latest")` enumerates that directory and would mistake
+        // a complete staging tree for an installed version during a concurrent
+        // install. A sibling of the store stays on the same filesystem so the
+        // final rename remains atomic.
+        let staging_root = install_path
+            .parent()
+            .and_then(|runtime_store| runtime_store.parent())
+            .unwrap_or(install_path)
+            .join(format!(
+                ".vx-install-stage-{}-{}",
+                self.store_name(),
+                version
+            ));
+
+        // Recover a fully staged install if a previous run crashed after
+        // removing the old directory but before committing the staging one;
+        // otherwise discard a stale, incomplete staging directory.
+        let staged_is_complete = ctx.fs.is_dir(&staging_root)
+            && layout_hint
+                .map(|layout| self.layout_executable_exists(&staging_root, layout, ctx))
+                .unwrap_or_else(|| {
+                    ctx.fs.exists(
+                        &staging_root.join(vx_paths::with_executable_extension(&self.executable)),
+                    )
+                });
+        if !ctx.fs.exists(install_path) && staged_is_complete {
+            std::fs::rename(&staging_root, install_path)?;
+        } else if ctx.fs.exists(&staging_root) {
+            ctx.fs.remove_dir_all(&staging_root)?;
+        }
+
         if ctx.fs.exists(install_path)
             && layout_hint
                 .is_none_or(|layout| self.layout_executable_exists(install_path, layout, ctx))
@@ -133,27 +174,55 @@ impl ManifestDrivenRuntime {
                 version.to_string(),
             ));
         }
-        // A published Rez bundle and a portable build can share one store
-        // directory. Keep any Rez package payloads that are already installed
-        // so reinstalling the portable build does not destroy an existing Rez
-        // environment. A staging failure must abort BEFORE the original
-        // directory is removed, otherwise a failed backup would silently
-        // delete the only copy of an existing Rez repository.
-        let rez_backup = preserve_rez_payloads(install_path, ctx)?;
 
+        // A directory read failure must abort the reinstall. Treating it as
+        // "no Rez package" would let a later deletion discard the only copy of
+        // an existing Rez repository.
+        let rez_paths = rez_payload_paths(install_path, ctx)?;
+
+        ctx.fs.create_dir_all(&staging_root)?;
+        let download_result = self
+            .download_layout_sources(url, &staging_root, layout_hint, ctx)
+            .await;
+        let source = match download_result {
+            Ok(source) => source,
+            Err(error) => {
+                let _ = ctx.fs.remove_dir_all(&staging_root);
+                return Err(error);
+            }
+        };
+
+        // Carry Rez payloads into the staged install before publishing the
+        // portable receipt, so a partial copy never leaves a valid completion
+        // marker behind.
+        let staged = (|| -> Result<()> {
+            for relative in &rez_paths {
+                let from = install_path.join(relative);
+                let to = staging_root.join(relative);
+                copy_tree(&from, &to, ctx).with_context(|| {
+                    format!(
+                        "Failed to preserve existing Rez payloads; aborting reinstall of {}",
+                        from.display()
+                    )
+                })?;
+            }
+            self.write_artifact_receipt(&staging_root, layout_hint, &source, ctx)
+        })();
+        if let Err(error) = staged {
+            let _ = ctx.fs.remove_dir_all(&staging_root);
+            return Err(error);
+        }
+
+        // Commit only the fully built install.
         if ctx.fs.exists(install_path) {
             ctx.fs.remove_dir_all(install_path)?;
         }
-
-        let download_result = self
-            .download_layout_sources(url, install_path, layout_hint, ctx)
-            .await;
-
-        if let Some(backup) = rez_backup {
-            backup.restore(install_path, ctx)?;
-        }
-
-        download_result?;
+        std::fs::rename(&staging_root, install_path).with_context(|| {
+            format!(
+                "Failed to commit staged installation at {}",
+                install_path.display()
+            )
+        })?;
 
         let exe_path = if let Some(layout) = layout_hint {
             self.resolve_exe_path_from_layout(install_path, layout)
@@ -179,13 +248,17 @@ impl ManifestDrivenRuntime {
         layout_fn(version.to_string()).await
     }
 
+    /// Download and extract a layout into `install_path`, returning the source
+    /// that succeeded. The artifact receipt is intentionally not written here:
+    /// callers publish it only after every install step (including Rez payload
+    /// restoration) has completed, so a partial install never looks complete.
     async fn download_layout_sources(
         &self,
         origin: &str,
         install_path: &std::path::Path,
         layout: Option<&serde_json::Value>,
         ctx: &RuntimeContext,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let metadata = build_layout_meta(layout)?;
         let mut sources = Vec::new();
         if let Some(mirrors) = layout.and_then(|value| value.get("mirror_urls")) {
@@ -212,24 +285,18 @@ impl ManifestDrivenRuntime {
             let result = ctx
                 .installer
                 .download_with_layout(&source, install_path, &metadata)
-                .await.and_then(|()| {
-                    if let Some(digest) = metadata.get("sha256") {
+                .await
+                .and_then(|()| {
+                    if metadata.contains_key("sha256") {
                         let layout = layout.expect("a digest originates in a layout");
                         if !self.layout_files_exist(install_path, layout, ctx) {
                             anyhow::bail!("Verified artifact is missing its executable or required build files");
                         }
-                        // Readers hold this same store lock. An interrupted write
-                        // leaves an invalid receipt and will force a fresh install.
-                        ctx.fs.write(&install_path.join(".vx-artifact.json"), &serde_json::json!({
-                            "schema_version": 1,
-                            "sha256": digest,
-                            "source": source,
-                        }).to_string())?;
                     }
                     Ok(())
                 });
             match result {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(source),
                 Err(error) => {
                     warn!(%source, %error, "Artifact source failed; retaining the fixed digest for fallback");
                     if ctx.fs.exists(install_path) {
@@ -240,6 +307,32 @@ impl ManifestDrivenRuntime {
             }
         }
         Err(last_error.expect("the origin always supplies one source"))
+    }
+
+    /// Publish the portable artifact receipt only after the full install is in
+    /// place. A digest-bound layout needs this receipt to validate later starts.
+    fn write_artifact_receipt(
+        &self,
+        install_path: &Path,
+        layout: Option<&serde_json::Value>,
+        source: &str,
+        ctx: &crate::RuntimeContext,
+    ) -> Result<()> {
+        let Some(digest) = layout.and_then(|layout| layout.get("sha256")) else {
+            return Ok(());
+        };
+        let Some(digest) = digest.as_str() else {
+            anyhow::bail!("sha256 must be a string");
+        };
+        ctx.fs.write(
+            &install_path.join(".vx-artifact.json"),
+            &serde_json::json!({
+                "schema_version": 1,
+                "sha256": digest,
+                "source": source,
+            })
+            .to_string(),
+        )
     }
 
     /// Install via system package managers and script strategies.
@@ -402,47 +495,15 @@ fn build_layout_meta(layout: Option<&serde_json::Value>) -> Result<HashMap<Strin
     Ok(meta)
 }
 
-/// Paths in a Rez bundle repository that are not part of a portable install.
-///
-/// A Rez bundle unpacks its package definitions (`<name>/<version>/package.py`)
-/// alongside `platform/` and `arch/` package directories. Portable archives do
-/// not own those paths, so they can be carried across a portable reinstall.
-#[derive(Default)]
-struct RezPayloadBackup {
-    root: Option<std::path::PathBuf>,
-    paths: Vec<String>,
-}
-
-impl RezPayloadBackup {
-    fn restore(&self, install_path: &Path, ctx: &crate::RuntimeContext) -> Result<()> {
-        let Some(root) = &self.root else {
-            return Ok(());
-        };
-        for relative in &self.paths {
-            let source = root.join(relative);
-            let target = install_path.join(relative);
-            if let Some(parent) = target.parent() {
-                ctx.fs.create_dir_all(parent)?;
-            }
-            copy_tree(&source, &target, ctx)?;
-        }
-        let _ = std::fs::remove_dir_all(root);
-        Ok(())
-    }
-}
-
-/// Detect and stage Rez-only paths from an existing installation so a portable
-/// reinstall can restore them. Returns `Ok(None)` when no Rez payload is
-/// present. A staging error is returned as `Err` so the caller aborts BEFORE
-/// deleting the original, unbacked-up Rez repository.
-fn preserve_rez_payloads(
-    install_path: &Path,
-    ctx: &crate::RuntimeContext,
-) -> Result<Option<RezPayloadBackup>> {
+/// Detect Rez-only paths in an existing install that must be carried into a
+/// portable reinstall. Any directory read failure is returned as an error: an
+/// unreadable directory must never be mistaken for "no Rez package", because
+/// the subsequent delete would then discard the only copy of the bundle.
+fn rez_payload_paths(install_path: &Path, ctx: &crate::RuntimeContext) -> Result<Vec<String>> {
     if !ctx.fs.is_dir(install_path) {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let mut paths: Vec<String> = Vec::new();
+    let mut paths = Vec::new();
     // Rez package roots are either `platform/<name>/package.py` or
     // `<name>/<version>/package.py`. Both live one or two levels below the
     // install root; portable archives never ship a `package.py` at those
@@ -458,49 +519,14 @@ fn preserve_rez_payloads(
         let has_direct_package = ctx.fs.is_file(&top_dir.join("package.py"));
         let has_versioned_package = ctx
             .fs
-            .read_dir(&top_dir)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .any(|entry| ctx.fs.is_file(&entry.join("package.py")))
-            })
-            .unwrap_or(false);
+            .read_dir(&top_dir)?
+            .iter()
+            .any(|entry| ctx.fs.is_file(&entry.join("package.py")));
         if has_direct_package || has_versioned_package {
             paths.push(name.to_string());
         }
     }
-    if paths.is_empty() {
-        return Ok(None);
-    }
-    let root = std::env::temp_dir().join(format!(
-        "vx-rez-payload-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
-    ));
-    let backup = RezPayloadBackup {
-        root: Some(root.clone()),
-        paths: paths.clone(),
-    };
-    for relative in &paths {
-        let target = root.join(relative);
-        if let Some(parent) = target.parent()
-            && let Err(error) = std::fs::create_dir_all(parent)
-        {
-            let _ = std::fs::remove_dir_all(&root);
-            return Err(error)
-                .context("Failed to preserve existing Rez payloads; aborting reinstall");
-        }
-        if let Err(error) = copy_tree(&install_path.join(relative), &target, ctx) {
-            warn!(%error, "Failed to preserve Rez payload before reinstall; aborting");
-            let _ = std::fs::remove_dir_all(&root);
-            return Err(error)
-                .context("Failed to preserve existing Rez payloads; aborting reinstall");
-        }
-    }
-    Ok(Some(backup))
+    Ok(paths)
 }
 
 fn copy_tree(source: &Path, target: &Path, ctx: &crate::RuntimeContext) -> Result<()> {
