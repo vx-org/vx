@@ -127,6 +127,12 @@ fn python37_keeps_its_published_rez_bundle(
         asset["url"].as_str().unwrap().ends_with(".rez.tar.zst"),
         "published Rez bundle asset must be resolved"
     );
+    // A clean portable install shares this store directory with the Rez
+    // bundle, so activation must be gated on the Rez package payload.
+    assert_eq!(
+        request["required_package_path"], "python/3.7.9/package.py",
+        "3.7.9 Rez activation must require the resolved package payload"
+    );
 }
 
 fn windows_x64() -> PlatformInfo {

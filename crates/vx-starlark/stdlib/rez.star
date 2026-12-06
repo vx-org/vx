@@ -40,7 +40,8 @@ _DEFAULT_TARGETS = {
 
 def rez_bundle_source(owner, repo, tool, targets = None, unsupported_targets = {},
                       programs = {}, versions_url = None,
-                      bundle_schema_version = 1, published = True, release_tags = None):
+                      bundle_schema_version = 1, published = True, release_tags = None,
+                      require_package_payload = False):
     """Create provider functions for immutable Rez package bundle releases.
 
     `targets` maps either a vx `os/arch` pair or an exact target triple to the
@@ -55,6 +56,12 @@ def rez_bundle_source(owner, repo, tool, targets = None, unsupported_targets = {
     to activate one from an ordinary installation and fail during prepare.
     With `release_tags`, only explicitly mapped versions activate a bundle.
     Values can name immutable packaging revisions such as tool-1.0.0-r1.
+
+    `require_package_payload` makes activation conditional on the bundle's
+    package definition being present in the store directory. A provider that
+    installs a portable payload into the same directory uses it to keep
+    ordinary installs from being blocked by a Rez solve against a directory
+    that holds no Rez packages.
     """
     if versions_url == None:
         versions_url = "https://api.github.com/repos/{}/{}/releases?per_page=100".format(
@@ -133,11 +140,15 @@ def rez_bundle_source(owner, repo, tool, targets = None, unsupported_targets = {
         rez_platform = _rez_platform(ctx)
         rez_arch = _rez_arch(ctx)
         asset = download_url(ctx, version)
+        # The bundle's own package definition is the cheapest reliable marker
+        # that a Rez repository (not a portable payload) is installed here.
+        required_package_path = "{}/{}/package.py".format(tool, version) if require_package_payload else None
         return {
             "__type": "rez_bundle_request",
             "enabled": enabled,
             "bundle_schema_version": bundle_schema_version,
             "repository": ".",
+            "required_package_path": required_package_path,
             "requirements": [
                 "{}-{}".format(tool, version),
                 "platform-{}".format(rez_platform),

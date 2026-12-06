@@ -91,6 +91,7 @@ _REZ_SDK = rez_bundle_source(
     targets = {key: triple for key, triple in _PBS_TRIPLES.items() if key.endswith("/x64")},
     programs = {"python": "python"},
     release_tags = _BUNDLE_RELEASES,
+    require_package_payload = True,
 )
 rez_fetch_versions = _REZ_SDK["fetch_versions"]
 rez_download_url = _REZ_SDK["download_url"]

@@ -149,6 +149,45 @@ fn write_test_executable(directory: &Path) -> PathBuf {
     executable
 }
 
+#[test]
+fn missing_required_bundle_payload_skips_activation_and_uses_the_portable_runtime() {
+    let fixture = BundleFixture::new();
+    // No package.py is written: this is what a clean portable install of the
+    // same version looks like in the shared store directory.
+    let repository = fixture.repository().to_path_buf();
+    let runtime = ManifestDrivenRuntime::new("tool", "test", ProviderSource::BuiltIn)
+        .with_store_name("tool-rez")
+        .with_rez_bundle(move |_version| {
+            let repository = repository.clone();
+            Box::pin(async move {
+                Ok(Some(
+                    RezBundleRequest::new(
+                        repository,
+                        ["tool-1.0.0"],
+                        host_platform(),
+                        host_architecture(),
+                        "vx-rez-runtime-test-tool",
+                    )
+                    .with_required_package_path("tool/1.0.0/package.py"),
+                ))
+            })
+        });
+    let context = ExecutionContext {
+        working_dir: None,
+        env: HashMap::new(),
+        capture_output: false,
+        timeout: None,
+        executor: Arc::new(RealCommandExecutor),
+    };
+
+    let prepared = tokio_test::block_on(runtime.prepare_execution("1.0.0", &context))
+        .expect("a missing Rez payload must not abort ordinary startup");
+
+    assert!(!prepared.proxy_ready);
+    assert!(prepared.executable_override.is_none());
+    assert!(prepared.env_vars.is_empty());
+}
+
 #[cfg(windows)]
 fn assert_same_path(actual: &Path, expected: &Path) {
     assert!(
