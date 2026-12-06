@@ -51,6 +51,8 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       ci: ${{ steps.filter.outputs.ci }}
       scripts: ${{ steps.filter.outputs.scripts }}
+      # Audit inputs: changes here must run the gate even when no Rust crate changed.
+      audit: ${{ steps.filter.outputs.audit }}
 
       # Crate-level changes
       core: ${{ steps.filter.outputs.core }}
@@ -276,6 +278,10 @@ jobs:
           echo "docs=$(check_pattern '^docs/')" >> $GITHUB_OUTPUT
           echo "ci=$(check_pattern '^(\.github/workflows/|action\.yml)')" >> $GITHUB_OUTPUT
           echo "scripts=$(check_pattern '^(scripts/|install.*\.(sh|ps1))')" >> $GITHUB_OUTPUT
+          # Anything that can change the audit result or how it is invoked must
+          # trigger the gate. Otherwise a lockfile/advisory/justfile-only change
+          # skips the audit while the aggregate CI Success still reports green.
+          echo "audit=$(check_pattern '^(\.cargo/audit\.toml|justfile|Cargo\.(toml|lock)|\.github/workflows/(ci|security-audit)\.yml)$')" >> $GITHUB_OUTPUT
           echo "core=$(check_pattern '^crates/vx-core/')" >> $GITHUB_OUTPUT
           echo "paths=$(check_pattern '^crates/vx-paths/')" >> $GITHUB_OUTPUT
           echo "runtime=$(check_pattern '^crates/vx-runtime/')" >> $GITHUB_OUTPUT
@@ -1092,7 +1098,9 @@ jobs:
     name: Security Audit
     runs-on: ubuntu-latest
     needs: detect-changes
-    if: needs.detect-changes.outputs.should_build == 'true'
+    # Run for any audit input in addition to the normal build triggers: a change
+    # confined to .cargo/audit.toml or the justfile must not skip the gate.
+    if: needs.detect-changes.outputs.should_build == 'true' || needs.detect-changes.outputs.audit == 'true'
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7

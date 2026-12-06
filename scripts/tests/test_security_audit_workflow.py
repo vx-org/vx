@@ -32,6 +32,20 @@ def job_body(workflow: str, name: str) -> str:
     return match.group(1)
 
 
+def filter_pattern(name: str) -> str:
+    """Return the grep -E pattern assigned to a detect-changes output."""
+    match = re.search(rf'echo "{name}=\$\(check_pattern \'([^\']+)\'\)"', CI)
+    if match is None:
+        raise AssertionError(f"Missing detect-changes filter: {name}")
+    return match.group(1)
+
+
+def check_pattern(pattern: str, changed: str) -> bool:
+    return subprocess.run(
+        ["grep", "-qE", pattern], input=changed, text=True, check=False,
+    ).returncode == 0
+
+
 class SecurityAuditWorkflowTests(unittest.TestCase):
     def test_recipe_audits_existing_lock_and_propagates_failure(self) -> None:
         # A leading '-' makes just ignore a failing command. Keep one command,
@@ -82,6 +96,44 @@ class SecurityAuditWorkflowTests(unittest.TestCase):
                     self.assertEqual(result.returncode, status, result.stderr)
                     self.assertEqual((root / "args.txt").read_text(), "cargo audit --deny warnings\n")
                     self.assertEqual(lock.read_bytes(), original)
+
+    def test_audit_input_changes_run_the_gate(self) -> None:
+        # A change to any audit input must select the security-audit job, even
+        # when no Rust crate changed and should_build is false. Otherwise the
+        # aggregate CI Success reports green while the audit never ran.
+        audit_pattern = filter_pattern("audit")
+        condition = re.search(
+            r"(?m)^\s*if:\s*(.*)$", job_body(CI, "security-audit")
+        )
+        self.assertIsNotNone(condition, "security-audit must have an if condition")
+        # The job must run on should_build OR on the dedicated audit flag.
+        self.assertRegex(
+            condition.group(1),
+            r"should_build\s*==\s*'true'\s*\|\|\s*needs\.detect-changes\.outputs\.audit\s*==\s*'true'",
+        )
+
+        for path in (
+            ".cargo/audit.toml",
+            "justfile",
+            "Cargo.toml",
+            "Cargo.lock",
+            ".github/workflows/ci.yml",
+            ".github/workflows/security-audit.yml",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(
+                    check_pattern(audit_pattern, path),
+                    f"{path} must be detected as an audit input",
+                )
+
+        # Unrelated changes must not trigger the gate on the audit flag.
+        for path in ("docs/index.md", "crates/vx-cli/src/main.rs"):
+            with self.subTest(path=path):
+                self.assertFalse(check_pattern(audit_pattern, path))
+
+    def test_detect_changes_exposes_audit_output(self) -> None:
+        self.assertIn("      audit: ${{ steps.filter.outputs.audit }}\n", CI)
+        self.assertIn("steps.filter.outputs.audit", CI)
 
     def test_failed_or_cancelled_audit_fails_ci_success(self) -> None:
         gate = job_body(CI, "ci-success")
