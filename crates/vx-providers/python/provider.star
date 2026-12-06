@@ -82,17 +82,15 @@ _PBS_TRIPLES = {
 }
 
 _BUNDLE_RELEASES = {"3.7.9": "python-3.7.9"}
-# The pinned 3.7.9 portable build must not be replaced by a Rez bundle:
-# upstream release discovery drifted, so the verified asset and digest win.
-_REZ_BUNDLE_RELEASES = {
-    version: tag for version, tag in _BUNDLE_RELEASES.items()
-    if not version.startswith("3.7.")
-}
+# Keep the published 3.7.9 Rez bundle in the allowlist: existing Rez
+# environments must keep resolving it. The pinned portable build below is
+# selected by download_url/install_layout for ordinary installs, so the two
+# activation paths stay independent.
 _REZ_SDK = rez_bundle_source(
     "vx-org", "python", "python",
     targets = {key: triple for key, triple in _PBS_TRIPLES.items() if key.endswith("/x64")},
     programs = {"python": "python"},
-    release_tags = _REZ_BUNDLE_RELEASES,
+    release_tags = _BUNDLE_RELEASES,
 )
 rez_fetch_versions = _REZ_SDK["fetch_versions"]
 rez_download_url = _REZ_SDK["download_url"]
@@ -156,6 +154,10 @@ def _is_pypy27(version):
 def _legacy37_artifact(ctx, version):
     if version != "3.7.9":
         fail("Python {} has no pinned portable build; request Python 3.7.9 explicitly".format(version))
+    # The pinned Linux archive links against glibc. Never hand it to a musl
+    # target: ctx.platform.target carries the real C runtime suffix.
+    if ctx.platform.os == "linux" and "musl" in ctx.platform.target:
+        fail("Python 3.7.9 portable build unavailable for {}; the pinned Linux archive requires glibc, not musl".format(ctx.platform.target))
     platform = _platform_key(ctx)
     artifact = _LEGACY_37_ASSETS.get(platform)
     if artifact == None:

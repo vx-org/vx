@@ -203,6 +203,32 @@ async fn test_python37_install_layout_strips_legacy_install_directory() {
     assert_eq!(layout["executable_paths"][0], "bin/python3");
 }
 
+#[rstest]
+#[case("download_url")]
+#[case("install_layout")]
+fn test_python37_musl_target_is_rejected_before_archive_selection(#[case] function: &str) {
+    let (star_path, content) = load_provider_content("python");
+    let engine = StarlarkEngine::new();
+    let mut ctx = vx_starlark::ProviderContext::new("python", std::env::temp_dir().join("vx-test"));
+    ctx.platform.os = "linux".to_string();
+    ctx.platform.arch = "x64".to_string();
+    ctx.platform.target = "x86_64-unknown-linux-musl".to_string();
+
+    let error = engine
+        .call_function(
+            &star_path,
+            &content,
+            function,
+            &ctx,
+            &[serde_json::json!("3.7.9")],
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("requires glibc, not musl"),
+        "musl must not select the glibc archive: {error}"
+    );
+}
+
 #[tokio::test]
 async fn test_python27_download_url_windows_uses_pypy_asset() {
     let (star_path, content) = load_provider_content("python");
