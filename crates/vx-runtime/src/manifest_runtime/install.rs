@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 use vx_system_pm::{PackageInstallSpec, PackageManagerRegistry};
 
@@ -136,8 +136,10 @@ impl ManifestDrivenRuntime {
         // A published Rez bundle and a portable build can share one store
         // directory. Keep any Rez package payloads that are already installed
         // so reinstalling the portable build does not destroy an existing Rez
-        // environment.
-        let rez_backup = preserve_rez_payloads(install_path, ctx);
+        // environment. A staging failure must abort BEFORE the original
+        // directory is removed, otherwise a failed backup would silently
+        // delete the only copy of an existing Rez repository.
+        let rez_backup = preserve_rez_payloads(install_path, ctx)?;
 
         if ctx.fs.exists(install_path) {
             ctx.fs.remove_dir_all(install_path)?;
@@ -430,22 +432,22 @@ impl RezPayloadBackup {
 }
 
 /// Detect and stage Rez-only paths from an existing installation so a portable
-/// reinstall can restore them. Returns `None` when no Rez payload is present.
+/// reinstall can restore them. Returns `Ok(None)` when no Rez payload is
+/// present. A staging error is returned as `Err` so the caller aborts BEFORE
+/// deleting the original, unbacked-up Rez repository.
 fn preserve_rez_payloads(
     install_path: &Path,
     ctx: &crate::RuntimeContext,
-) -> Option<RezPayloadBackup> {
+) -> Result<Option<RezPayloadBackup>> {
     if !ctx.fs.is_dir(install_path) {
-        return None;
+        return Ok(None);
     }
     let mut paths: Vec<String> = Vec::new();
     // Rez package roots are either `platform/<name>/package.py` or
     // `<name>/<version>/package.py`. Both live one or two levels below the
     // install root; portable archives never ship a `package.py` at those
     // depths.
-    let Ok(top_level) = ctx.fs.read_dir(install_path) else {
-        return None;
-    };
+    let top_level = ctx.fs.read_dir(install_path)?;
     for top_dir in top_level {
         let Some(name) = top_dir.file_name().and_then(|name| name.to_str()) else {
             continue;
@@ -468,7 +470,7 @@ fn preserve_rez_payloads(
         }
     }
     if paths.is_empty() {
-        return None;
+        return Ok(None);
     }
     let root = std::env::temp_dir().join(format!(
         "vx-rez-payload-{}-{}",
@@ -484,19 +486,21 @@ fn preserve_rez_payloads(
     };
     for relative in &paths {
         let target = root.join(relative);
-        if let Some(parent) = target.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if copy_tree(&install_path.join(relative), &target, ctx).is_err() {
-            warn!(
-                "Failed to preserve Rez payload {} before reinstall",
-                relative
-            );
+        if let Some(parent) = target.parent()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
             let _ = std::fs::remove_dir_all(&root);
-            return None;
+            return Err(error)
+                .context("Failed to preserve existing Rez payloads; aborting reinstall");
+        }
+        if let Err(error) = copy_tree(&install_path.join(relative), &target, ctx) {
+            warn!(%error, "Failed to preserve Rez payload before reinstall; aborting");
+            let _ = std::fs::remove_dir_all(&root);
+            return Err(error)
+                .context("Failed to preserve existing Rez payloads; aborting reinstall");
         }
     }
-    Some(backup)
+    Ok(Some(backup))
 }
 
 fn copy_tree(source: &Path, target: &Path, ctx: &crate::RuntimeContext) -> Result<()> {
