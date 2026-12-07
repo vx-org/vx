@@ -26,18 +26,41 @@ runtimes = [runtime_def("freecad", test_commands = [
 permissions = github_permissions(exec_cmds = ["winget", "brew", "apt"])
 fetch_versions = make_fetch_versions("FreeCAD", "FreeCAD")
 
+# FreeCAD used 1.x release tags until 2026, then moved to calendar versions
+# such as 26.3. Calendar releases renamed their portable assets: the Python
+# tag was dropped and the Windows archive/executables are lowercase.
+def _is_calendar_version(version):
+    parts = version.split(".")
+    return len(parts) > 0 and parts[0].isdigit() and int(parts[0]) >= 20
+
+def _is_supported_version(version):
+    parts = version.split(".")
+    if len(parts) == 0 or not parts[0].isdigit():
+        return False
+    return version.startswith("1.") or _is_calendar_version(version)
+
 def _release_prefix(version):
     return "FreeCAD_" + version + ("-conda" if version.startswith("1.0.") else "")
 
+def _portable_suffix(version):
+    return "" if _is_calendar_version(version) else "-py311"
+
+def _gui_executable(version):
+    return "freecad.exe" if _is_calendar_version(version) else "FreeCAD.exe"
+
+def _console_executable(version):
+    return "freecadcmd.exe" if _is_calendar_version(version) else "FreeCADCmd.exe"
+
 def download_url(ctx, version):
-    # The 1.x portable builds use Python 3.11. Earlier releases have other names.
-    if not version.startswith("1."):
+    if not _is_supported_version(version):
         return None
+    # Legacy 1.x portable builds embed Python 3.11; calendar builds do not.
+    suffix = _portable_suffix(version)
     if ctx.platform.os == "windows" and ctx.platform.arch == "x64":
-        asset = "{}-Windows-x86_64-py311.7z".format(_release_prefix(version))
+        asset = "{}-Windows-x86_64{}.7z".format(_release_prefix(version), suffix)
     elif ctx.platform.os == "linux" and ctx.platform.arch in ["x64", "arm64"]:
         arch = "x86_64" if ctx.platform.arch == "x64" else "aarch64"
-        asset = "{}-Linux-{}-py311.AppImage".format(_release_prefix(version), arch)
+        asset = "{}-Linux-{}{}.AppImage".format(_release_prefix(version), arch, suffix)
     else:
         return None
     return github_asset_url("FreeCAD", "FreeCAD", version, asset)
@@ -49,10 +72,10 @@ def install_layout(ctx, version):
         return {"type": "binary", "target_name": "freecad", "target_dir": "bin", "executable_paths": ["bin/freecad"]}
     return {
         "type": "archive",
-        "strip_prefix": "{}-Windows-x86_64-py311".format(_release_prefix(version)),
+        "strip_prefix": "{}-Windows-x86_64{}".format(_release_prefix(version), _portable_suffix(version)),
         "executable_paths": ["bin/FreeCAD.exe", "bin/freecad.exe", "bin/FreeCADCmd.exe", "bin/freecadcmd.exe"],
         # Both entry points are needed; a GUI-only cache cannot satisfy freecadcmd.
-        "required_paths": ["bin/FreeCAD.exe", "bin/FreeCADCmd.exe"],
+        "required_paths": ["bin/" + _gui_executable(version), "bin/" + _console_executable(version)],
     }
 
 system_install = system_install_strategies([
@@ -64,15 +87,15 @@ system_install = system_install_strategies([
 def store_root(ctx):
     return ctx.vx_home + "/store/freecad"
 
-def get_execute_path(ctx, _version):
+def get_execute_path(ctx, version):
     if ctx.runtime_name in ["freecadcmd", "FreeCADCmd", "freecad-cmd"]:
-        return ctx.install_dir + "/bin/FreeCADCmd.exe" if ctx.platform.os == "windows" else None
-    return ctx.install_dir + ("/bin/FreeCAD.exe" if ctx.platform.os == "windows" else "/bin/freecad")
+        return ctx.install_dir + "/bin/" + _console_executable(version) if ctx.platform.os == "windows" else None
+    return ctx.install_dir + ("/bin/" + _gui_executable(version) if ctx.platform.os == "windows" else "/bin/freecad")
 
-def environment(ctx, _version):
+def environment(ctx, version):
     ops = [env_prepend("PATH", ctx.install_dir + "/bin")]
     if ctx.platform.os == "windows":
-        ops.append(env_set("DCC_MCP_FREECAD_EXECUTABLE", ctx.install_dir + "/bin/FreeCADCmd.exe"))
+        ops.append(env_set("DCC_MCP_FREECAD_EXECUTABLE", ctx.install_dir + "/bin/" + _console_executable(version)))
     return ops
 # ---------------------------------------------------------------------------
 # Rez Next SDK provider descriptor
