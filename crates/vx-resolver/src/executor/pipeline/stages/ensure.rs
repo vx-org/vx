@@ -125,6 +125,12 @@ impl<'a> Stage<ExecutionPlan, ExecutionPlan> for EnsureStage<'a> {
     async fn execute(&self, mut plan: ExecutionPlan) -> Result<ExecutionPlan, EnsureError> {
         let repair_primary = self.mark_incomplete_primary_for_install(&mut plan).await;
 
+        let is_bundled = plan.primary.status == InstallStatus::NeedsInstall
+            && self
+                .registry
+                .and_then(|registry| registry.get_runtime(&plan.primary.name))
+                .is_some_and(|runtime| !runtime.is_version_installable("latest"));
+
         // Check if auto-install is enabled
         if !plan.config.auto_install && plan.needs_install() {
             let missing: Vec<String> = plan
@@ -132,10 +138,23 @@ impl<'a> Stage<ExecutionPlan, ExecutionPlan> for EnsureStage<'a> {
                 .iter()
                 .map(|r| r.name.clone())
                 .collect();
-            return Err(EnsureError::AutoInstallDisabled {
-                runtime: missing.join(", "),
-                version: "required".to_string(),
-            });
+            // A bundled primary is prepared from its already-installed parent below.
+            if !is_bundled || missing.len() > 1 {
+                if matches!(
+                    self.config.resolution_cache_mode,
+                    vx_runtime::CacheMode::Offline
+                ) {
+                    return Err(EnsureError::NotInstalled {
+                        runtime: missing.join(", "),
+                        hint: "Offline cache miss. Install the required runtime while online."
+                            .into(),
+                    });
+                }
+                return Err(EnsureError::AutoInstallDisabled {
+                    runtime: missing.join(", "),
+                    version: "required".to_string(),
+                });
+            }
         }
 
         // Check for platform-unsupported runtimes first
@@ -222,12 +241,6 @@ impl<'a> Stage<ExecutionPlan, ExecutionPlan> for EnsureStage<'a> {
             // This replaces the scattered is_version_installable() checks
             // that previously lived inside ensure_version_installed(),
             // install_runtime(), and the post-install result handling.
-            let is_bundled = self
-                .registry
-                .and_then(|r| r.get_runtime(&plan.primary.name))
-                .map(|rt| !rt.is_version_installable("latest"))
-                .unwrap_or(false);
-
             if is_bundled {
                 let version = plan
                     .primary

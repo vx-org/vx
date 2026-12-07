@@ -849,7 +849,7 @@ impl RealInstaller {
             let temp_path_owned = temp_path.clone();
             let dest_owned = dest.to_path_buf();
             let extract_op = || async { self.extract(&temp_path_owned, &dest_owned).await };
-            extract_op
+            let result = extract_op
                 .retry(
                     ExponentialBuilder::default()
                         .with_min_delay(Duration::from_secs(1))
@@ -864,7 +864,14 @@ impl RealInstaller {
                         "Retrying archive extraction after transient error"
                     );
                 })
-                .await?;
+                .await;
+            if result.is_err()
+                && let Some(cache) = &self.http.download_cache
+                && let Err(error) = cache.remove(url_without_fragment)
+            {
+                tracing::warn!(%error, "Failed to invalidate archive after extraction failure");
+            }
+            result?;
         } else {
             // Single executable file - place under bin/
             let bin_dir = dest.join("bin");

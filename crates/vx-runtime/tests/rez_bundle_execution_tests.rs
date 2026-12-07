@@ -169,3 +169,65 @@ fn assert_same_path(actual: &Path, expected: &Path) {
 fn assert_same_path(actual: &Path, expected: &Path) {
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn project_bundles_share_one_resolve_and_explicit_parent_environment() {
+    let a = BundleFixture::new();
+    let b = BundleFixture::new();
+    a.write_host_packages();
+    b.write_host_packages();
+    a.write_package(
+        "first",
+        "1",
+        "def commands():\n    env.FIRST = \"active\"\n",
+    );
+    b.write_package(
+        "second",
+        "2",
+        "def commands():\n    env.SECOND = \"active\"\n",
+    );
+    let bundles = [
+        RezBundleRequest::new(
+            a.repository(),
+            ["first-1"],
+            host_platform(),
+            host_architecture(),
+            "first",
+        ),
+        RezBundleRequest::new(
+            b.repository(),
+            ["second-2"],
+            host_platform(),
+            host_architecture(),
+            "second",
+        ),
+    ];
+    let parent = HashMap::from([("PROJECT_VALUE".to_owned(), "kept".to_owned())]);
+    let env = tokio_test::block_on(vx_runtime::manifest_runtime::activate_rez_bundles(
+        &bundles, parent,
+    ))
+    .expect("both package definitions resolve together");
+    assert_eq!(env["PROJECT_VALUE"], "kept");
+    assert_eq!(env["FIRST"], "active");
+    assert_eq!(env["SECOND"], "active");
+    assert!(env["REZ_USED_RESOLVE"].contains("first-1"));
+    assert!(env["REZ_USED_RESOLVE"].contains("second-2"));
+}
+
+#[test]
+fn project_activation_propagates_missing_requirements() {
+    let fixture = BundleFixture::new();
+    fixture.write_host_packages();
+    let bundle = RezBundleRequest::new(
+        fixture.repository(),
+        ["absent-1"],
+        host_platform(),
+        host_architecture(),
+        "absent",
+    );
+    let result = tokio_test::block_on(vx_runtime::manifest_runtime::activate_rez_bundles(
+        &[bundle],
+        HashMap::new(),
+    ));
+    assert!(result.is_err());
+}

@@ -36,6 +36,22 @@ pub fn execute_with_env(
     cmd: &str,
     env_vars: &HashMap<String, String>,
 ) -> Result<std::process::ExitStatus, EnvError> {
+    execute_script(cmd, env_vars, false)
+}
+
+/// Run a project script with the complete environment selected by VX.
+pub fn execute_in_environment(
+    cmd: &str,
+    env_vars: &HashMap<String, String>,
+) -> Result<std::process::ExitStatus, EnvError> {
+    execute_script(cmd, env_vars, true)
+}
+
+fn execute_script(
+    cmd: &str,
+    env_vars: &HashMap<String, String>,
+    replace_environment: bool,
+) -> Result<std::process::ExitStatus, EnvError> {
     use std::fs;
     use std::io::Write;
     use std::process::Command;
@@ -55,7 +71,17 @@ pub fn execute_with_env(
     let script_path = temp_dir.join(format!("vx_run_{}_{}.sh", script_id, timestamp));
 
     // Generate the script content
-    let script_content = generate_wrapper_script(cmd, env_vars);
+    // Supply package and project values to the process without rendering
+    // them as shell source or copying the parent environment into a file.
+    let script_content = generate_wrapper_script(cmd, &HashMap::new());
+    let shell = |name: &str| {
+        let mut command = Command::new(name);
+        if replace_environment {
+            command.env_clear();
+        }
+        command.envs(env_vars);
+        command
+    };
 
     // Write the script
     {
@@ -77,7 +103,7 @@ pub fn execute_with_env(
     let status = {
         // Try pwsh (PowerShell Core) first, fall back to powershell (Windows PowerShell)
         let script_path_str = script_path.to_string_lossy();
-        let pwsh_result = Command::new("pwsh")
+        let pwsh_result = shell("pwsh")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -92,7 +118,7 @@ pub fn execute_with_env(
             Ok(status) => Ok(status),
             Err(_) => {
                 // Fall back to Windows PowerShell
-                Command::new("powershell")
+                shell("powershell")
                     .args([
                         "-NoProfile",
                         "-NonInteractive",
@@ -110,13 +136,13 @@ pub fn execute_with_env(
     let status = {
         // Use bash with pipefail for better error handling
         // Fall back to sh if bash is not available
-        let bash_result = Command::new("bash").arg(&script_path).status();
+        let bash_result = shell("bash").arg(&script_path).status();
 
         match bash_result {
             Ok(status) => Ok(status),
             Err(_) => {
                 // Fall back to sh
-                Command::new("sh").arg(&script_path).status()
+                shell("sh").arg(&script_path).status()
             }
         }
     };

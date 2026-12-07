@@ -23,6 +23,34 @@ use vx_env::RuntimeSpec;
 use vx_runtime::{ProviderRegistry, Runtime, RuntimeContext};
 use vx_starlark::{RuntimeMeta, global_registry};
 
+/// Collect project bundles in stable order before the specs are consumed by
+/// the PATH builder. Legacy providers contribute through their existing hooks.
+pub async fn installed_rez_bundles(
+    registry: &ProviderRegistry,
+    context: &RuntimeContext,
+    specs: &[RuntimeSpec],
+) -> anyhow::Result<Vec<vx_runtime::RezBundleRequest>> {
+    let mut ordered: Vec<_> = specs.iter().collect();
+    ordered.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
+    let mut bundles = Vec::new();
+    for spec in ordered {
+        let Some(runtime) = registry.get_runtime(&spec.name) else {
+            continue;
+        };
+        // Use the project resolver for partial and wildcard pins just as dev
+        // does for provider hooks. Only activate an exact installed directory.
+        let version = global_registry()
+            .await
+            .get(runtime.store_name())
+            .and_then(|handle| handle.resolve_installed_version(&spec.version).ok())
+            .unwrap_or_else(|| spec.version.clone());
+        if let Some(bundle) = runtime.installed_rez_bundle(&version, context).await? {
+            bundles.push(bundle);
+        }
+    }
+    Ok(bundles)
+}
+
 /// Build the [`RuntimeSpec`] used to place one declared tool on the PATH.
 ///
 /// Falls back to `provider.star`'s `system_paths` globs when the tool has no
