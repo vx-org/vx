@@ -405,6 +405,13 @@ impl StarlarkProvider {
             required_string("program")?,
         );
         request.bundle_schema_version = schema_version;
+        if let Some(marker) = value
+            .get("required_package_path")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty())
+        {
+            request = request.with_required_package_path(marker);
+        }
         Ok(Some(request))
     }
 

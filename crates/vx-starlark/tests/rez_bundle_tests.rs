@@ -85,6 +85,56 @@ fn witr_uses_the_reviewed_bundle_only_for_its_published_version(
     }
 }
 
+const PYTHON_PROVIDER_SOURCE: &str = include_str!("../../vx-providers/python/provider.star");
+
+#[rstest]
+#[case("windows", "x64", "x86_64-pc-windows-msvc")]
+#[case("linux", "x64", "x86_64-unknown-linux-gnu")]
+#[case("macos", "x64", "x86_64-apple-darwin")]
+fn python37_keeps_its_published_rez_bundle(
+    #[case] os: &str,
+    #[case] arch: &str,
+    #[case] target: &str,
+) {
+    let engine = StarlarkEngine::new();
+    let platform = PlatformInfo {
+        os: os.to_string(),
+        arch: arch.to_string(),
+        target: target.to_string(),
+    };
+    let context = ProviderContext::new("python", std::env::temp_dir())
+        .with_platform(&platform)
+        .with_runtime_name("python");
+    let request = engine
+        .call_function(
+            std::path::Path::new("<builtin:python>"),
+            PYTHON_PROVIDER_SOURCE,
+            "rez_bundle",
+            &context,
+            &[serde_json::json!("3.7.9")],
+        )
+        .expect("python Rez bundle evaluates");
+    assert_eq!(request["__type"], "rez_bundle_request");
+    assert_eq!(
+        request["enabled"], true,
+        "3.7.9 Rez bundle must stay enabled"
+    );
+    assert_eq!(request["program"], "python");
+    assert_eq!(request["requirements"][0], "python-3.7.9");
+    let asset = &request["asset"];
+    assert_eq!(asset["release_tag"], "python-3.7.9");
+    assert!(
+        asset["url"].as_str().unwrap().ends_with(".rez.tar.zst"),
+        "published Rez bundle asset must be resolved"
+    );
+    // A clean portable install shares this store directory with the Rez
+    // bundle, so activation must be gated on the Rez package payload.
+    assert_eq!(
+        request["required_package_path"], "python/3.7.9/package.py",
+        "3.7.9 Rez activation must require the resolved package payload"
+    );
+}
+
 fn windows_x64() -> PlatformInfo {
     PlatformInfo {
         os: "windows".to_string(),

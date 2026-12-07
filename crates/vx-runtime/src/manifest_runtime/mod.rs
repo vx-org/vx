@@ -366,6 +366,11 @@ pub struct RezBundleRequest {
     pub architecture: String,
     /// Program to resolve from the activated environment.
     pub program: PathBuf,
+    /// Optional path relative to the resolved repository that must exist for
+    /// activation to proceed. Providers with both a portable install and a
+    /// published Rez bundle use this to keep ordinary portable installs from
+    /// being blocked by a Rez solve against a directory that has no packages.
+    pub required_package_path: Option<PathBuf>,
 }
 
 impl RezBundleRequest {
@@ -395,7 +400,15 @@ impl RezBundleRequest {
             platform: platform.into(),
             architecture: architecture.into(),
             program: program.into(),
+            required_package_path: None,
         }
+    }
+
+    /// Require a package payload file (relative to the repository) to exist
+    /// before this bundle is activated.
+    pub fn with_required_package_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.required_package_path = Some(path.into());
+        self
     }
 }
 
@@ -961,6 +974,40 @@ impl ManifestDrivenRuntime {
         layout: &serde_json::Value,
         ctx: &RuntimeContext,
     ) -> bool {
+        if !self.layout_files_exist(install_dir, layout, ctx) {
+            return false;
+        }
+        let Some(digest) = layout.get("sha256") else {
+            return true;
+        };
+        let Some(digest) = digest.as_str() else {
+            return false;
+        };
+        let Ok(receipt) = ctx
+            .fs
+            .read_to_string(&install_dir.join(".vx-artifact.json"))
+        else {
+            return false;
+        };
+        let Ok(receipt) = serde_json::from_str::<serde_json::Value>(&receipt) else {
+            return false;
+        };
+        receipt
+            .get("schema_version")
+            .and_then(|value| value.as_u64())
+            == Some(1)
+            && receipt
+                .get("sha256")
+                .and_then(|value| value.as_str())
+                .is_some_and(|actual| actual.eq_ignore_ascii_case(digest))
+    }
+
+    pub(crate) fn layout_files_exist(
+        &self,
+        install_dir: &std::path::Path,
+        layout: &serde_json::Value,
+        ctx: &RuntimeContext,
+    ) -> bool {
         ctx.fs
             .exists(&self.resolve_exe_path_from_layout(install_dir, layout))
             && layout
@@ -1241,6 +1288,24 @@ impl Runtime for ManifestDrivenRuntime {
                         .version_store_dir(self.store_name(), version)
                         .join(&request.repository)
                 };
+                // A provider may publish a Rez bundle while also installing a
+                // portable payload into the same store directory (Python 3.7.9
+                // is one such case). Only attempt activation when the bundle's
+                // package payload is actually present. Otherwise fall through
+                // to the ordinary resolved executable so a clean portable
+                // install still starts.
+                if let Some(ref required) = request.required_package_path
+                    && !repository.join(required).is_file()
+                {
+                    debug!(
+                        "Skipping Rez activation for {} {}: bundle payload {} is not installed",
+                        self.name,
+                        version,
+                        required.display()
+                    );
+                    return Ok(crate::ExecutionPrep::default());
+                }
+
                 let resolve_request = vx_rez_adapter::ResolveRequest::new(
                     request.requirements.iter().map(String::as_str),
                 )
