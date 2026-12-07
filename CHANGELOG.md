@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.9.40](https://github.com/vx-org/vx/compare/v0.9.39...v0.9.40) (2026-12-07)
+
+
+### Features
+
+* validate trusted pull request deliveries ([#1238](https://github.com/vx-org/vx/issues/1238)) ([34dbb21](https://github.com/vx-org/vx/commit/34dbb21dea07ae7efa687aea57f2202812484010))
+
+
+### Bug Fixes
+
+* **deps:** update auditable lockfile and record advisory exceptions ([3a1cf19](https://github.com/vx-org/vx/commit/3a1cf1939c02fff07e77d171fb315b6ae63163cc))
+* preserve verified Python 3.7 workflows ([1b1664a](https://github.com/vx-org/vx/commit/1b1664a0768ee976c3722b0f0e012a17c3a10735))
+* **provider:** support FreeCAD calendar release assets ([472812f](https://github.com/vx-org/vx/commit/472812f17f94e55a6525c609bbfcdb12d0f88c6f))
+* **python:** restore Rez activation and reject musl for 3.7.9 ([3455bf6](https://github.com/vx-org/vx/commit/3455bf6c9f9223280346f08ba0ac8d6a2f4234a8))
+* **python:** separate portable and Rez activation on 3.7.9 ([eecf46d](https://github.com/vx-org/vx/commit/eecf46df2a57cd3470f613673b516d555a9534e0))
+* **runtime:** abort portable reinstall when Rez payload staging fails ([182b1c8](https://github.com/vx-org/vx/commit/182b1c8b3cfdb1d25f696d8ca2e06934a6ef48ea))
+* **runtime:** harden staged install recovery and atomic commit ([cd93a92](https://github.com/vx-org/vx/commit/cd93a92c3e0c18cddee205ed1053146d3a82aab2))
+* **runtime:** make portable reinstall transactional around Rez payloads ([f6c0934](https://github.com/vx-org/vx/commit/f6c0934a55e16a7c3a2fff93e94979e81e705a98))
+* **rust:** stream the 7z SFX payload instead of copying it to a temp file ([f0e60c9](https://github.com/vx-org/vx/commit/f0e60c919058c542c485f30a52c8acf811e7c491))
+* verify legacy Python distributions and build workflows ([103f168](https://github.com/vx-org/vx/commit/103f168264f771339a2feb4c2cbe30abe34e76b9))
+* verify setup action version ([#1239](https://github.com/vx-org/vx/issues/1239)) ([9c10e2a](https://github.com/vx-org/vx/commit/9c10e2acae37933ab351e71b11999ac1fa5457ab))
+
 ## [0.9.39](https://github.com/vx-org/vx/compare/v0.9.38...v0.9.39) (2026-12-02)
 
 
