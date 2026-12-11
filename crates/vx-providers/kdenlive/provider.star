@@ -1,4 +1,6 @@
 # The Windows standalone executable is a 7z SFX, not an installer to execute.
+load("@vx//stdlib:rez.star", "rez_bundle_source")
+
 load("@vx//stdlib:provider.star", "runtime_def", "system_permissions", "pkg_strategy", "system_install_strategies")
 load("@vx//stdlib:http.star", "fetch_html_versions")
 load("@vx//stdlib:env.star", "env_prepend", "env_set")
@@ -98,3 +100,17 @@ def environment(ctx, version):
         ]:
             ops.append(env_set(variable, ctx.install_dir + "/bin/" + binary + ".exe"))
     return ops
+
+# Kdenlive is distributed as portable archives / app bundles, not as a published
+# Rez package. Keep the descriptor declared but inactive so the runtime bridge
+# continues to use the ordinary install pipeline.
+_REZ_SDK = rez_bundle_source(
+    "vx-org",
+    "vx-rez-packages",
+    "kdenlive",
+    published = False,
+)
+rez_fetch_versions = _REZ_SDK["fetch_versions"]
+rez_download_url = _REZ_SDK["download_url"]
+rez_install_layout = _REZ_SDK["install_layout"]
+rez_bundle = _REZ_SDK["rez_bundle"]
