@@ -8,16 +8,23 @@
 //! - ProvidedBy (executable from another runtime)
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tracing::{debug, info, warn};
 use vx_system_pm::{PackageInstallSpec, PackageManagerRegistry};
 
+use crate::runtime::install_impl::InstallLock;
 use crate::{InstallResult, Runtime, RuntimeContext, platform::Platform};
 
 use super::ManifestDrivenRuntime;
 use super::types::InstallStrategy;
+
+/// Marker written only after every install step succeeded (download, Rez
+/// payload restore, receipt). Staging recovery promotes a directory only when
+/// this marker is present, so a partially extracted tree is never mistaken
+/// for a complete install.
+const INSTALL_COMPLETE_MARKER: &str = ".vx-install-complete";
 
 impl ManifestDrivenRuntime {
     /// Install the runtime using the best available strategy.
@@ -30,7 +37,7 @@ impl ManifestDrivenRuntime {
     /// 5. Script-based installation
     pub async fn install_impl(&self, version: &str, ctx: &RuntimeContext) -> Result<InstallResult> {
         let platform = Platform::current();
-        let store_name = self.bundled_with.as_deref().unwrap_or(&self.name);
+        let store_name = self.store_name();
         let base_path = ctx.paths.version_store_dir(store_name, version);
         // New layout: install directly to version dir (no platform subdirectory).
         // Old layout used base_path.join(platform.as_str()).
@@ -44,10 +51,13 @@ impl ManifestDrivenRuntime {
             .await;
         }
 
+        // Protect the physical store shared by primary and bundled runtimes.
+        // Keep the guard through cache checks, cleanup and archive processing.
+        let _install_lock = InstallLock::acquire(&install_path).await?;
+
         // Try Starlark-driven install_layout first (provides URL + strip_prefix + exe paths)
-        if let Some(ref layout_fn) = self.install_layout_fn
-            && let Some(layout) = layout_fn(version.to_string()).await?
-        {
+        let layout_hint = self.resolve_layout_hint(version).await?;
+        if let Some(ref layout) = layout_hint {
             let url = layout
                 .get("url")
                 .and_then(|u| u.as_str())
@@ -60,9 +70,9 @@ impl ManifestDrivenRuntime {
                 );
 
                 if ctx.fs.exists(&install_path)
-                    && self.layout_executable_exists(&install_path, &layout, ctx)
+                    && self.layout_executable_exists(&install_path, layout, ctx)
                 {
-                    let exe_path = self.resolve_exe_path_from_layout(&install_path, &layout);
+                    let exe_path = self.resolve_exe_path_from_layout(&install_path, layout);
                     return Ok(InstallResult::already_installed(
                         install_path,
                         exe_path,
@@ -73,16 +83,12 @@ impl ManifestDrivenRuntime {
                     ctx.fs.remove_dir_all(&install_path)?;
                 }
 
-                let mut layout_meta = HashMap::new();
-                if let Some(prefix) = layout.get("strip_prefix").and_then(|s| s.as_str()) {
-                    layout_meta.insert("strip_prefix".to_string(), prefix.to_string());
-                }
-
-                ctx.installer
-                    .download_with_layout(&url, &install_path, &layout_meta)
+                let source = self
+                    .download_layout_sources(&url, &install_path, Some(layout), ctx)
                     .await?;
+                self.write_artifact_receipt(&install_path, Some(layout), &source, ctx)?;
 
-                let exe_path = self.resolve_exe_path_from_layout(&install_path, &layout);
+                let exe_path = self.resolve_exe_path_from_layout(&install_path, layout);
                 return Ok(InstallResult::success(
                     install_path,
                     exe_path,
@@ -94,7 +100,13 @@ impl ManifestDrivenRuntime {
         // Try direct download URL
         if let Some(url) = self.download_url(version, &platform).await? {
             return self
-                .install_via_direct_download(version, &url, &install_path, ctx)
+                .install_via_direct_download(
+                    version,
+                    &url,
+                    &install_path,
+                    layout_hint.as_ref(),
+                    ctx,
+                )
                 .await;
         }
 
@@ -109,19 +121,71 @@ impl ManifestDrivenRuntime {
         version: &str,
         url: &str,
         install_path: &std::path::Path,
+        layout_hint: Option<&serde_json::Value>,
         ctx: &RuntimeContext,
     ) -> Result<InstallResult> {
         info!("Installing {} via direct download from {}", self.name, url);
 
-        // Resolve install_layout once for strip_prefix / executable_paths hints
-        let layout_hint = self.resolve_layout_hint(version).await;
+        // A published Rez bundle and a portable build can share one store
+        // directory. Build the complete install in a staging directory and
+        // commit it with a single rename: if the portable download or a Rez
+        // payload copy fails, the original directory (including its Rez
+        // packages) is untouched and a retry starts from a clean state. No
+        // partial install or portable receipt is ever published at the real
+        // install path.
+        // Keep the staging directory out of the version store itself:
+        // `is_installed("latest")` enumerates that directory and would mistake
+        // a complete staging tree for an installed version during a concurrent
+        // install. A sibling of the store stays on the same filesystem so the
+        // final rename remains atomic.
+        let staging_root = install_path
+            .parent()
+            .and_then(|runtime_store| runtime_store.parent())
+            .unwrap_or(install_path)
+            .join(format!(
+                ".vx-install-stage-{}-{}",
+                self.store_name(),
+                version
+            ));
+
+        // Recover a fully staged install if a previous run crashed after
+        // removing the old directory but before committing the staging one;
+        // otherwise discard a stale, incomplete staging directory.
+        // Only the completion marker, written after every install step, may
+        // authorize recovery. Finding just an executable (or even a receipt)
+        // is not enough: an interrupted extraction can leave those behind
+        // while later files are still missing, and promoting it would skip a
+        // fresh install.
+        let staged_is_complete = ctx.fs.is_dir(&staging_root)
+            && ctx.fs.is_file(&staging_root.join(INSTALL_COMPLETE_MARKER));
+        if staged_is_complete {
+            // The staged tree is the authoritative complete install: it was
+            // built from the original directory before any removal plus the
+            // freshly downloaded portable payload. Always prefer it over a
+            // leftover install directory, which may be partial (e.g. a prior
+            // removal failed after deleting some Rez packages). If removing
+            // the leftover fails, keep the staged tree intact for a retry.
+            if ctx.fs.exists(install_path) {
+                ctx.fs
+                    .remove_dir_all(install_path)
+                    .with_context(|| {
+                        format!(
+                            "Failed to remove partial install at {}; complete staged install preserved at {} for retry",
+                            install_path.display(),
+                            staging_root.display()
+                        )
+                    })?;
+            }
+            std::fs::rename(&staging_root, install_path)?;
+        } else if ctx.fs.exists(&staging_root) {
+            ctx.fs.remove_dir_all(&staging_root)?;
+        }
 
         if ctx.fs.exists(install_path)
             && layout_hint
-                .as_ref()
                 .is_none_or(|layout| self.layout_executable_exists(install_path, layout, ctx))
         {
-            let exe_path = if let Some(ref layout) = layout_hint {
+            let exe_path = if let Some(layout) = layout_hint {
                 self.resolve_exe_path_from_layout(install_path, layout)
             } else {
                 install_path.join(vx_paths::with_executable_extension(&self.executable))
@@ -132,19 +196,76 @@ impl ManifestDrivenRuntime {
                 version.to_string(),
             ));
         }
-        if ctx.fs.exists(install_path) {
-            ctx.fs.remove_dir_all(install_path)?;
+
+        // A directory read failure must abort the reinstall. Treating it as
+        // "no Rez package" would let a later deletion discard the only copy of
+        // an existing Rez repository.
+        let rez_paths = rez_payload_paths(install_path, ctx)?;
+
+        ctx.fs.create_dir_all(&staging_root)?;
+        let download_result = self
+            .download_layout_sources(url, &staging_root, layout_hint, ctx)
+            .await;
+        let source = match download_result {
+            Ok(source) => source,
+            Err(error) => {
+                let _ = ctx.fs.remove_dir_all(&staging_root);
+                return Err(error);
+            }
+        };
+
+        // Carry Rez payloads into the staged install before publishing the
+        // portable receipt, so a partial copy never leaves a valid completion
+        // marker behind.
+        let staged = (|| -> Result<()> {
+            for relative in &rez_paths {
+                let from = install_path.join(relative);
+                let to = staging_root.join(relative);
+                copy_tree(&from, &to, ctx).with_context(|| {
+                    format!(
+                        "Failed to preserve existing Rez payloads; aborting reinstall of {}",
+                        from.display()
+                    )
+                })?;
+            }
+            self.write_artifact_receipt(&staging_root, layout_hint, &source, ctx)?;
+            // The marker is written last, after every step succeeded. Only a
+            // tree with this marker is eligible for staging recovery.
+            ctx.fs
+                .write(&staging_root.join(INSTALL_COMPLETE_MARKER), "1")
+        })();
+        if let Err(error) = staged {
+            let _ = ctx.fs.remove_dir_all(&staging_root);
+            return Err(error);
         }
 
-        // Build layout metadata for download_with_layout
-        let layout_meta = build_layout_meta(layout_hint.as_ref());
-        debug!("layout_meta for download_with_layout: {:?}", layout_meta);
+        // Commit only the fully built install. If removing the old directory
+        // fails partway through, keep the complete staged tree (with its
+        // marker) so a retry can promote it instead of rebuilding from a
+        // partially deleted original and permanently losing Rez packages.
+        if ctx.fs.exists(install_path)
+            && let Err(error) = ctx.fs.remove_dir_all(install_path)
+        {
+            warn!(
+                %error,
+                "Failed to remove old install directory; keeping the complete staged install for retry"
+            );
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to remove old install directory at {}; staged install preserved at {} for retry",
+                    install_path.display(),
+                    staging_root.display()
+                )
+            });
+        }
+        std::fs::rename(&staging_root, install_path).with_context(|| {
+            format!(
+                "Failed to commit staged installation at {}",
+                install_path.display()
+            )
+        })?;
 
-        ctx.installer
-            .download_with_layout(url, install_path, &layout_meta)
-            .await?;
-
-        let exe_path = if let Some(ref layout) = layout_hint {
+        let exe_path = if let Some(layout) = layout_hint {
             self.resolve_exe_path_from_layout(install_path, layout)
         } else {
             install_path.join(vx_paths::with_executable_extension(&self.executable))
@@ -158,24 +279,101 @@ impl ManifestDrivenRuntime {
 
     /// Resolve the install_layout hint (strip_prefix, executable_paths) for a version.
     ///
-    /// Calls `install_layout_fn` once and caches the result. Returns `None` if
+    /// Calls `install_layout_fn` once. Returns `None` if
     /// no layout function is set or the function returns `None`.
-    async fn resolve_layout_hint(&self, version: &str) -> Option<serde_json::Value> {
-        let layout_fn = self.install_layout_fn.as_ref()?;
-        match layout_fn(version.to_string()).await {
-            Ok(Some(layout)) => {
-                debug!("install_layout_fn returned: {:?}", layout);
-                Some(layout)
+    async fn resolve_layout_hint(&self, version: &str) -> Result<Option<serde_json::Value>> {
+        let Some(layout_fn) = self.install_layout_fn.as_ref() else {
+            return Ok(None);
+        };
+        // A malformed integrity contract must never degrade to an unchecked download.
+        layout_fn(version.to_string()).await
+    }
+
+    /// Download and extract a layout into `install_path`, returning the source
+    /// that succeeded. The artifact receipt is intentionally not written here:
+    /// callers publish it only after every install step (including Rez payload
+    /// restoration) has completed, so a partial install never looks complete.
+    async fn download_layout_sources(
+        &self,
+        origin: &str,
+        install_path: &std::path::Path,
+        layout: Option<&serde_json::Value>,
+        ctx: &RuntimeContext,
+    ) -> Result<String> {
+        let metadata = build_layout_meta(layout)?;
+        let mut sources = Vec::new();
+        if let Some(mirrors) = layout.and_then(|value| value.get("mirror_urls")) {
+            let mirrors = mirrors
+                .as_array()
+                .ok_or_else(|| anyhow::anyhow!("mirror_urls must be a list"))?;
+            if !mirrors.is_empty() && !metadata.contains_key("sha256") {
+                anyhow::bail!("Artifact mirrors require a fixed SHA256 digest");
             }
-            Ok(None) => {
-                debug!("install_layout_fn returned None");
-                None
-            }
-            Err(e) => {
-                warn!("install_layout_fn failed: {}", e);
-                None
+            for mirror in mirrors {
+                let mirror = mirror
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("mirror_urls must contain strings"))?;
+                if !sources.iter().any(|source| source == mirror) {
+                    sources.push(mirror.to_string());
+                }
             }
         }
+        if !sources.iter().any(|source| source == origin) {
+            sources.push(origin.to_string());
+        }
+        let mut last_error = None;
+        for source in sources {
+            let result = ctx
+                .installer
+                .download_with_layout(&source, install_path, &metadata)
+                .await
+                .and_then(|()| {
+                    if metadata.contains_key("sha256") {
+                        let layout = layout.expect("a digest originates in a layout");
+                        if !self.layout_files_exist(install_path, layout, ctx) {
+                            anyhow::bail!("Verified artifact is missing its executable or required build files");
+                        }
+                    }
+                    Ok(())
+                });
+            match result {
+                Ok(()) => return Ok(source),
+                Err(error) => {
+                    warn!(%source, %error, "Artifact source failed; retaining the fixed digest for fallback");
+                    if ctx.fs.exists(install_path) {
+                        ctx.fs.remove_dir_all(install_path)?;
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.expect("the origin always supplies one source"))
+    }
+
+    /// Publish the portable artifact receipt only after the full install is in
+    /// place. A digest-bound layout needs this receipt to validate later starts.
+    fn write_artifact_receipt(
+        &self,
+        install_path: &Path,
+        layout: Option<&serde_json::Value>,
+        source: &str,
+        ctx: &crate::RuntimeContext,
+    ) -> Result<()> {
+        let Some(digest) = layout.and_then(|layout| layout.get("sha256")) else {
+            return Ok(());
+        };
+        let Some(digest) = digest.as_str() else {
+            anyhow::bail!("sha256 must be a string");
+        };
+        ctx.fs.write(
+            &install_path.join(".vx-artifact.json"),
+            &serde_json::json!({
+                "schema_version": 1,
+                "sha256": digest,
+                "source": source,
+            })
+            .to_string(),
+        )
     }
 
     /// Install via system package managers and script strategies.
@@ -307,10 +505,10 @@ impl ManifestDrivenRuntime {
 }
 
 /// Build layout metadata HashMap from an optional Starlark layout descriptor.
-fn build_layout_meta(layout: Option<&serde_json::Value>) -> HashMap<String, String> {
+fn build_layout_meta(layout: Option<&serde_json::Value>) -> Result<HashMap<String, String>> {
     let mut meta = HashMap::new();
     let Some(layout) = layout else {
-        return meta;
+        return Ok(meta);
     };
 
     if let Some(prefix) = layout.get("strip_prefix").and_then(|s| s.as_str()) {
@@ -326,5 +524,66 @@ fn build_layout_meta(layout: Option<&serde_json::Value>) -> HashMap<String, Stri
     if let Some(dir) = layout.get("target_dir").and_then(|s| s.as_str()) {
         meta.insert("target_dir".to_string(), dir.to_string());
     }
-    meta
+    if let Some(digest) = layout.get("sha256") {
+        let digest = digest
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("sha256 must be a string"))?;
+        if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            anyhow::bail!("Invalid artifact SHA256: expected exactly 64 hexadecimal characters");
+        }
+        meta.insert("sha256".to_string(), digest.to_string());
+    }
+    Ok(meta)
+}
+
+/// Detect Rez-only paths in an existing install that must be carried into a
+/// portable reinstall. Any directory read failure is returned as an error: an
+/// unreadable directory must never be mistaken for "no Rez package", because
+/// the subsequent delete would then discard the only copy of the bundle.
+fn rez_payload_paths(install_path: &Path, ctx: &crate::RuntimeContext) -> Result<Vec<String>> {
+    if !ctx.fs.is_dir(install_path) {
+        return Ok(Vec::new());
+    }
+    let mut paths = Vec::new();
+    // Rez package roots are either `platform/<name>/package.py` or
+    // `<name>/<version>/package.py`. Both live one or two levels below the
+    // install root; portable archives never ship a `package.py` at those
+    // depths.
+    let top_level = ctx.fs.read_dir(install_path)?;
+    for top_dir in top_level {
+        let Some(name) = top_dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !ctx.fs.is_dir(&top_dir) {
+            continue;
+        }
+        let has_direct_package = ctx.fs.is_file(&top_dir.join("package.py"));
+        let has_versioned_package = ctx
+            .fs
+            .read_dir(&top_dir)?
+            .iter()
+            .any(|entry| ctx.fs.is_file(&entry.join("package.py")));
+        if has_direct_package || has_versioned_package {
+            paths.push(name.to_string());
+        }
+    }
+    Ok(paths)
+}
+
+fn copy_tree(source: &Path, target: &Path, ctx: &crate::RuntimeContext) -> Result<()> {
+    if ctx.fs.is_dir(source) {
+        ctx.fs.create_dir_all(target)?;
+        for entry in ctx.fs.read_dir(source)? {
+            let file_name = entry
+                .file_name()
+                .ok_or_else(|| anyhow::anyhow!("invalid Rez payload entry: {}", entry.display()))?;
+            copy_tree(&entry, &target.join(file_name), ctx)?;
+        }
+    } else {
+        if let Some(parent) = target.parent() {
+            ctx.fs.create_dir_all(parent)?;
+        }
+        ctx.fs.copy(source, target)?;
+    }
+    Ok(())
 }

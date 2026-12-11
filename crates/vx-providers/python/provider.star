@@ -1,3 +1,5 @@
+load("@vx//stdlib:rez.star", "rez_bundle_source")
+
 load("@vx//stdlib:system_install.star", "cross_platform_install")
 # provider.star - Python provider
 #
@@ -79,12 +81,53 @@ _PBS_TRIPLES = {
     "linux/arm64":  "aarch64-unknown-linux-gnu",
 }
 
+_BUNDLE_RELEASES = {"3.7.9": "python-3.7.9"}
+# Keep the published 3.7.9 Rez bundle in the allowlist: existing Rez
+# environments must keep resolving it. The pinned portable build below is
+# selected by download_url/install_layout for ordinary installs, so the two
+# activation paths stay independent.
+_REZ_SDK = rez_bundle_source(
+    "vx-org", "python", "python",
+    targets = {key: triple for key, triple in _PBS_TRIPLES.items() if key.endswith("/x64")},
+    programs = {"python": "python"},
+    release_tags = _BUNDLE_RELEASES,
+    require_package_payload = True,
+)
+rez_fetch_versions = _REZ_SDK["fetch_versions"]
+rez_download_url = _REZ_SDK["download_url"]
+rez_install_layout = _REZ_SDK["install_layout"]
+rez_bundle = _REZ_SDK["rez_bundle"]
+
 _LEGACY_37_ASSETS = {
-    # python-build-standalone's 20200822 release predates the modern
-    # cpython-{version}+{build_tag}-{triple}-install_only_stripped naming.
-    "windows/x64": "cpython-3.7.9-x86_64-pc-windows-msvc-shared-pgo-20200823T0118.tar.zst",
-    "macos/x64":   "cpython-3.7.9-x86_64-apple-darwin-pgo-20200823T0123.tar.zst",
-    "linux/x64":   "cpython-3.7.9-x86_64-unknown-linux-gnu-pgo-20200823T0036.tar.zst",
+    # Fixed lifecycle catalog: release metadata must not select a different
+    # artifact after upstream stops publishing this Python line.
+    # Digests are VX intake pins of official HTTPS release assets; these old
+    # releases publish no checksums or signatures. They are not publisher hashes.
+    "windows/x64": {
+        "release": "20200822",
+        "asset": "cpython-3.7.9-x86_64-pc-windows-msvc-shared-pgo-20200823T0118.tar.zst",
+        "sha256": "8769a244cfe54c32c5253b78897a0fe82fe419dfde653b1afc3f5f20594cca89",
+        "asset_id": 24195911,
+        "size": 31429615,
+        "required_paths": ["Lib/site.py", "Lib/venv/__init__.py", "include/Python.h", "libs/python37.lib"],
+    },
+    "macos/x64": {
+        # The 20200822 build has an unwanted libintl.dylib dependency.
+        "release": "20200823",
+        "asset": "cpython-3.7.9-x86_64-apple-darwin-pgo-20200823T2228.tar.zst",
+        "sha256": "53657e7712cc7b24491fb1fc66dcc8f47a577fc77df137178746987ba4c5afb8",
+        "asset_id": 24211674,
+        "size": 26136896,
+        "required_paths": ["lib/python3.7/site.py", "lib/python3.7/venv/__init__.py", "include/python3.7m/Python.h", "lib/libpython3.7m.a", "lib/libpython3.7m.dylib"],
+    },
+    "linux/x64": {
+        "release": "20200822",
+        "asset": "cpython-3.7.9-x86_64-unknown-linux-gnu-pgo-20200823T0036.tar.zst",
+        "sha256": "c6d6256d13e929e77e7ee6e53470fe63ad19d173fee6d56bb1b2dbda67081543",
+        "asset_id": 24195897,
+        "size": 28357634,
+        "required_paths": ["lib/python3.7/site.py", "lib/python3.7/venv/__init__.py", "include/python3.7m/Python.h", "lib/libpython3.7m.a", "lib/libpython3.7m.so.1.0"],
+    },
 }
 
 _PYPY27_VERSION = "2.7.18"
@@ -102,11 +145,25 @@ def _pbs_triple(ctx):
 def _platform_key(ctx):
     return "{}/{}".format(ctx.platform.os, ctx.platform.arch)
 
-def _is_legacy_37(version, build_tag):
-    return version == "3.7.9" and build_tag == "20200822"
+def _bundle_install_dir(asset, version):
+    return "python/{}/platform-{}/arch-{}/payload/install".format(
+        version, asset["rez_platform"], asset["architecture"])
 
 def _is_pypy27(version):
     return version == _PYPY27_VERSION
+
+def _legacy37_artifact(ctx, version):
+    if version != "3.7.9":
+        fail("Python {} has no pinned portable build; request Python 3.7.9 explicitly".format(version))
+    # The pinned Linux archive links against glibc. Never hand it to a musl
+    # target: ctx.platform.target carries the real C runtime suffix.
+    if ctx.platform.os == "linux" and "musl" in ctx.platform.target:
+        fail("Python 3.7.9 portable build unavailable for {}; the pinned Linux archive requires glibc, not musl".format(ctx.platform.target))
+    platform = _platform_key(ctx)
+    artifact = _LEGACY_37_ASSETS.get(platform)
+    if artifact == None:
+        fail("Python 3.7.9 portable build unavailable for {}; supported platforms: Windows x64, Linux x64, macOS x64".format(platform))
+    return artifact
 
 # ---------------------------------------------------------------------------
 # download_url — python-build-standalone asset
@@ -119,17 +176,19 @@ def download_url(ctx, version):
             return None
         return "https://downloads.python.org/pypy/{}".format(asset)
 
+    if version.startswith("3.7."):
+        artifact = _legacy37_artifact(ctx, version)
+        return github_asset_url("astral-sh", "python-build-standalone", artifact["release"], artifact["asset"])
+
     triple = _pbs_triple(ctx)
     if not triple:
         return None
     build_tag = ctx.version_date
     if not build_tag:
         return None
-    if _is_legacy_37(version, build_tag):
-        asset = _LEGACY_37_ASSETS.get(_platform_key(ctx))
-        if not asset:
-            return None
-        return github_asset_url("astral-sh", "python-build-standalone", build_tag, asset)
+    if version in _BUNDLE_RELEASES:
+        asset = rez_download_url(ctx, version)
+        return asset if asset["supported"] else None
     asset = "cpython-{}+{}-{}-install_only_stripped.tar.gz".format(version, build_tag, triple)
     return github_asset_url("astral-sh", "python-build-standalone", build_tag, asset)
 
@@ -157,9 +216,8 @@ def install_layout(ctx, version):
             "executable_paths": exe_paths,
         }
 
-    if version == "3.7.9":
-        if _LEGACY_37_ASSETS.get(_platform_key(ctx)) == None:
-            return None
+    if version.startswith("3.7."):
+        artifact = _legacy37_artifact(ctx, version)
         if ctx.platform.os == "windows":
             exe_paths = ["python.exe"]
         else:
@@ -168,7 +226,19 @@ def install_layout(ctx, version):
             "type":             "archive",
             "strip_prefix":     "python/install",
             "executable_paths": exe_paths,
+            "required_paths":   artifact["required_paths"],
+            "sha256":           artifact["sha256"],
+            "mirror_urls":      [],
         }
+
+    if version in _BUNDLE_RELEASES:
+        asset = rez_download_url(ctx, version)
+        if not asset["supported"]:
+            return None
+        layout = rez_install_layout(ctx, version)
+        name = "python.exe" if ctx.platform.os == "windows" else "bin/python"
+        layout["executable_paths"] = [_bundle_install_dir(asset, version) + "/" + name]
+        return layout
 
     # The python-build-standalone tarball has a top-level "python/" directory.
     # We explicitly strip it so the install dir contains bin/, lib/, etc. directly.
@@ -190,7 +260,14 @@ def install_layout(ctx, version):
 def store_root(ctx):
     return ctx.vx_home + "/store/python"
 
+def _uses_rez_bundle(version):
+    return version in _BUNDLE_RELEASES and not version.startswith("3.7.")
+
 def get_execute_path(ctx, version):
+    if _uses_rez_bundle(version):
+        layout = install_layout(ctx, version)
+        if layout:
+            return ctx.install_dir + "/" + layout["executable_paths"][0]
     if _is_pypy27(version):
         if ctx.platform.os == "windows":
             return ctx.install_dir + "/pypy.exe"
@@ -203,16 +280,21 @@ def get_execute_path(ctx, version):
 def post_install(_ctx, _version):
     return None
 
-def environment(ctx, _version):
+def environment(ctx, version):
     # Do NOT set PYTHONHOME — python-build-standalone is self-contained and
     # auto-detects its prefix.  Setting PYTHONHOME incorrectly causes
     # "ModuleNotFoundError: No module named 'encodings'" (see #696).
+    install_dir = ctx.install_dir
+    if _uses_rez_bundle(version):
+        asset = rez_download_url(ctx, version)
+        if asset["supported"]:
+            install_dir = install_dir + "/" + _bundle_install_dir(asset, version)
     if ctx.platform.os == "windows":
         return [
-            env_prepend("PATH", ctx.install_dir),
+            env_prepend("PATH", install_dir),
         ]
     return [
-        env_prepend("PATH", ctx.install_dir + "/bin"),
+        env_prepend("PATH", install_dir + "/bin"),
     ]
 
 # ---------------------------------------------------------------------------

@@ -1,4 +1,0 @@
-vx.toml: patch (36 lines)
-crates/vx-resolver/src/executor/environment.rs: patch (32 lines)
-crates/vx-resolver/src/executor/fallback.rs: patch (204 lines)
-crates/vx-providers/rust/provider.star: patch (74 lines)

@@ -75,7 +75,13 @@ impl PlatformInfo {
         let os_triple = match platform.os {
             vx_runtime::Os::Windows => "pc-windows-msvc",
             vx_runtime::Os::MacOS => "apple-darwin",
-            vx_runtime::Os::Linux => "unknown-linux-gnu",
+            vx_runtime::Os::Linux => {
+                if platform.libc.is_musl() {
+                    "unknown-linux-musl"
+                } else {
+                    "unknown-linux-gnu"
+                }
+            }
             vx_runtime::Os::FreeBSD => "unknown-freebsd",
             vx_runtime::Os::Unknown => "unknown",
         };
@@ -590,5 +596,21 @@ mod tests {
         assert_eq!(info.os, "linux");
         assert_eq!(info.arch, "x86");
         assert_eq!(info.target, "i686-unknown-linux-gnu");
+
+        let musl = vx_runtime::Platform::with_libc(
+            vx_runtime::Os::Linux,
+            vx_runtime::Arch::X86_64,
+            vx_runtime::Libc::Musl,
+        );
+        let info = PlatformInfo::from_runtime_platform(&musl);
+        assert_eq!(info.target, "x86_64-unknown-linux-musl");
+
+        let gnu = vx_runtime::Platform::with_libc(
+            vx_runtime::Os::Linux,
+            vx_runtime::Arch::X86_64,
+            vx_runtime::Libc::Gnu,
+        );
+        let info = PlatformInfo::from_runtime_platform(&gnu);
+        assert_eq!(info.target, "x86_64-unknown-linux-gnu");
     }
 }
