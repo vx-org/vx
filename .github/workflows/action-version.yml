@@ -1,0 +1,51 @@
+name: Action version selection
+
+on:
+  pull_request:
+    paths:
+      - action.yml
+      - install.sh
+      - install.ps1
+      - .github/workflows/action-version.yml
+  push:
+    branches: [main]
+    paths:
+      - action.yml
+      - install.sh
+      - install.ps1
+      - .github/workflows/action-version.yml
+  workflow_dispatch:
+
+jobs:
+  versions:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        versions:
+          - { initial: '0.9.34', requested: '0.9.34' }
+          - { initial: '0.9.34', requested: '0.9.38' }
+          - { initial: '0.9.38', requested: '0.9.34' }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the initial version
+        uses: ./
+        with:
+          version: ${{ matrix.versions.initial }}
+          cache: false
+      - name: Select the requested version
+        id: requested
+        uses: ./
+        with:
+          version: ${{ matrix.versions.requested }}
+          cache: false
+      - name: Verify the selected binary and action output
+        shell: bash
+        env:
+          EXPECTED: ${{ matrix.versions.requested }}
+          ACTUAL: ${{ steps.requested.outputs.version }}
+        run: |
+          set -euo pipefail
+          test "$ACTUAL" = "$EXPECTED"
+          test "$(vx --version | awk 'NR == 1 {print $2}')" = "$EXPECTED"

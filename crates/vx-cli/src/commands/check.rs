@@ -41,7 +41,8 @@ use std::env;
 use vx_paths::project::LOCK_FILE_NAME;
 use vx_resolver::{
     ConflictDetector, LockFile, RUSTUP_MANAGED, Version, VersionRangeConfig, VersionRangeResolver,
-    VersionRequest, executable_for, find_rustup_executable, versions_conflict,
+    VersionRequest, effective_toolchain_version, executable_for, find_rustup_executable,
+    is_rust_toolchain_runtime, versions_conflict,
 };
 use vx_runtime::ProviderRegistry;
 
@@ -146,12 +147,43 @@ pub async fn handle(
     let rust_owner =
         |name: &str, config_version: &str| rust_toolchain_owner(name, config_version, project_root);
 
+    let pin_mismatch_severity = config
+        .check
+        .as_ref()
+        .map(|check| check.pin_mismatch_severity())
+        .unwrap_or_default();
+
     for (name, config_version, status, path, detected_version) in &statuses {
         let mut tool_ok = true;
         let mut tool_warnings = Vec::new();
         let mut tool_errors = Vec::new();
 
         let rust_owner = rust_owner(name, config_version);
+
+        // The toolchain that will actually run, for the tools whose version is decided
+        // outside vx's store. Resolved once and reused: both the "installed" column and
+        // the pin comparison below need it, and each call spawns `rustc --version`.
+        //
+        // A numeric pin used to be validated only when something *named* a toolchain (a
+        // `rust-toolchain.toml`, an exported `RUSTUP_TOOLCHAIN`, ...). With none of those
+        // present — the case this bug is about — `owner.channel()` was `None`, every
+        // branch was skipped, and a `rust = "1.93.1"` pin was silently ignored while the
+        // build ran on stable. Falling back to the resolved toolchain gives the
+        // comparison a real value in every case.
+        //
+        // The fallback is gated on the runtime name rather than on `rust_owner`, because
+        // `rust_toolchain_owner` returns `None` precisely when no override names a
+        // toolchain: gating on it made this arm unreachable in the one case it exists to
+        // cover.
+        let effective_version = if is_rust_toolchain_runtime(name) {
+            rust_owner
+                .as_ref()
+                .and_then(|owner| owner.channel())
+                .map(str::to_string)
+                .or_else(|| effective_toolchain_version(project_root))
+        } else {
+            None
+        };
 
         // Determine status type
         let (status_type, installed_version) = match status {
@@ -161,7 +193,8 @@ pub async fn handle(
                     .clone()
                     .or_else(|| path.as_ref().and_then(|p| extract_version_from_path(p)))
                     .unwrap_or_else(|| config_version.clone());
-                (RequirementStatusType::Installed, Some(ver))
+                let ver = installed_version_for(name, Some(ver), effective_version.as_deref());
+                (RequirementStatusType::Installed, ver)
             }
             ToolStatus::SystemFallback => {
                 if let Some(owner) = &rust_owner {
@@ -184,17 +217,25 @@ pub async fn handle(
                             owner.reason()
                         ));
                     }
+                    // Report the version that will actually run, not just the channel an
+                    // override names: `rust = "rustup-managed"` carries no channel, and
+                    // an empty "installed" column is what made a drifting pin invisible.
                     (
                         RequirementStatusType::SystemFallback,
-                        owner.channel().map(str::to_string),
+                        owner
+                            .channel()
+                            .map(str::to_string)
+                            .or_else(|| effective_version.clone()),
                     )
                 } else {
                     tool_warnings.push("Using system fallback version".to_string());
                     // Still report the detected version if available
-                    (
-                        RequirementStatusType::SystemFallback,
+                    let ver = installed_version_for(
+                        name,
                         detected_version.clone(),
-                    )
+                        effective_version.as_deref(),
+                    );
+                    (RequirementStatusType::SystemFallback, ver)
                 }
             }
             ToolStatus::NotInstalled => {
@@ -205,23 +246,31 @@ pub async fn handle(
             }
         };
 
-        // A numeric pin that disagrees with the toolchain that will actually run is an
-        // error, not a warning: silently ignoring such a pin is exactly what let the
-        // original bug ship unnoticed.
-        if let Some(owner) = &rust_owner
-            && let Some(channel) = owner.channel()
-            && versions_conflict(config_version, channel)
+        if let Some(actual) = &effective_version
+            && versions_conflict(config_version, actual)
         {
-            tool_errors.push(format!(
-                "{} is pinned to {} in vx.toml but {} selects {} — the vx.toml pin is ignored. \
+            let reason = rust_owner
+                .as_ref()
+                .map(|owner| owner.reason())
+                .unwrap_or_else(|| "the toolchain resolved on this machine".to_string());
+
+            let message = format!(
+                "{} is pinned to {} in vx.toml but {} runs {} — the vx.toml pin is ignored. \
                  Remove it, or set rust = \"{}\" to record that rustup owns the toolchain.",
-                name,
-                config_version,
-                owner.reason(),
-                channel,
-                RUSTUP_MANAGED,
-            ));
-            tool_ok = false;
+                name, config_version, reason, actual, RUSTUP_MANAGED,
+            );
+
+            // Warn by default. Failing here would turn every already-drifting repository
+            // red on upgrade, which is a breaking change to a published CLI contract;
+            // repositories that want the pin enforced opt in with
+            // `[check] toolchain_pin_mismatch = "error"`, or silence it entirely with
+            // "ignore" when the drift is known and accepted.
+            if pin_mismatch_severity.is_error() {
+                tool_errors.push(message);
+                tool_ok = false;
+            } else if !pin_mismatch_severity.is_ignored() {
+                tool_warnings.push(message);
+            }
         }
 
         // Check lock file consistency
@@ -391,6 +440,28 @@ fn render_text_output(output: &CheckOutput, detailed: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Pick the version to report as `installed` for one tool.
+///
+/// For Rust the store path or a detected value can describe the rustup wrapper
+/// rather than the toolchain that will actually run, so the resolved toolchain
+/// wins when it is known. Without it, falling back to the declared pin reported
+/// a pin as the installed version: a repository pinned to `1.0.0` while `1.99.0`
+/// ran showed `installed = 1.0.0` and the drift was invisible.
+///
+/// Non-Rust tools keep the previous behaviour exactly.
+pub fn installed_version_for(
+    name: &str,
+    detected: Option<String>,
+    effective_version: Option<&str>,
+) -> Option<String> {
+    if is_rust_toolchain_runtime(name)
+        && let Some(actual) = effective_version
+    {
+        return Some(actual.to_string());
+    }
+    detected
 }
 
 /// Extract version from executable path
