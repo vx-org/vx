@@ -1,0 +1,21 @@
+[
+ {
+  "run_id": 36434809387,
+  "created": "2026-09-28T14:17:03Z",
+  "conclusion": "failure",
+  "branch": "agent/pm-delivery/skills-global-3733",
+  "sha": "f7e3382840f3",
+  "url": "https://github.com/loonghao/vx/actions/runs/36434809387",
+  "job_id": 108973895736,
+  "job_conclusion": "failure",
+  "log_state": "ok",
+  "log_bytes": 370819,
+  "syntax_error_FAIL": 3,
+  "syntax_error_PASS": 0,
+  "vet_FAIL": 3,
+  "vet_PASS": 0,
+  "no_such_tool": 6,
+  "sample": "2026-09-28T14:33:31.0599250Z     \u001b[31;1mShould show syntax error, got stdout: , stderr: go: no such tool \"compile\"\u001b[0m",
+  "goctx": ""
+ }
+]

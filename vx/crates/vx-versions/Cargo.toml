@@ -1,0 +1,30 @@
+[package]
+name = "vx-versions"
+version.workspace = true
+edition.workspace = true
+description = "Core version types and resolution logic for vx - VersionInfo, VersionResolver, VersionCache"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Core
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+
+# Serialization
+serde = { workspace = true }
+serde_json = { workspace = true }
+bincode = { workspace = true }
+
+# Utilities
+chrono = { workspace = true }
+
+# Internal dependencies
+vx-cache = { workspace = true }
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
+
+[dev-dependencies]
+rstest = { workspace = true }
+tempfile = { workspace = true }

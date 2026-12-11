@@ -1,0 +1,211 @@
+# Release Please workflow
+# Runs on push to main to create/update release PRs
+# When a release PR is merged, creates a GitHub Release and tag
+# Then triggers the cargo-dist Release workflow via workflow_dispatch
+#
+# Note: Tags created by GITHUB_TOKEN do NOT trigger other workflows'
+# on.push.tags events (GitHub security limitation). We work around this
+# by explicitly dispatching the Release workflow after release creation.
+#
+# DESIGN: Two-job approach to solve duplicate PR problem
+#
+# Problem: When a release PR is merged (commit = "chore: release vX.Y.Z"),
+# the push to main triggers this workflow. release-please action needs to
+# run to create the tag + GitHub Release + trigger Release workflow.
+# However, if the job-level `if` guard skips the entire job, release-please
+# never gets to create the tag, breaking the release pipeline (v0.8.11 bug).
+#
+# But if we let release-please run unconditionally, it may also create a
+# new PR on the same run (duplicate PR, issue #713).
+#
+# Solution: Use two separate jobs:
+# 1. "release" job (runs on release commits): Only handles tag/release
+#    creation. Uses skip-github-pull-request to prevent creating new PRs.
+# 2. "update-pr" job (skips on release commits): Handles creating/updating
+#    release PRs for normal feature/fix commits.
+#
+# RACE CONDITION FIX (v0.8.34 regression, run 25286122285):
+# release-please-action@v5 can create the release (tag + GitHub Release) from
+# *either* job, because it always tags merged release PRs when it sees them —
+# independent of the skip-github-pull-request flag. Specifically, when a fix
+# commit's `update-pr` job starts running just after the release PR is merged,
+# it detects the merged PR and creates the release itself. The subsequent
+# `release` job (on the release commit) then reports releases_created=false
+# because the release already exists, and the "Trigger Release workflow" step
+# is skipped — so cargo-dist never runs for that version.
+#
+# Fix: Both jobs trigger the Release workflow when their release-please step
+# reports releases_created=true. Additionally, the `release` job checks whether
+# the manifest tag already has a GitHub Release before invoking release-please.
+# If it does, skip release-please to avoid duplicate tag/release failures, then
+# dispatch cargo-dist only when the release has no assets and no Release workflow
+# is already active.
+
+name: Release Please
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+jobs:
+  # Job 1: Handle release creation (tag + GitHub Release)
+  # MUST run on release commits to detect merged release PRs and create tags.
+  # skip-github-pull-request prevents creating new/duplicate PRs.
+  release:
+    runs-on: ubuntu-latest
+    if: >-
+      startsWith(github.event.head_commit.message, 'chore: release')
+    outputs:
+      releases_created: ${{ steps.release.outputs.releases_created || 'false' }}
+      tag_name: ${{ steps.release.outputs.tag_name || steps.release-state.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Check existing release state
+        id: release-state
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r '."."' .release-please-manifest.json)
+          if [ -z "$version" ] || [ "$version" = "null" ]; then
+            echo "::warning::Could not read version from .release-please-manifest.json."
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
+            echo "asset_count=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          tag="v${version}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Release commit targets ${tag}."
+
+          if asset_count=$(gh release view "$tag" --repo "${{ github.repository }}" --json assets --jq '.assets | length' 2>/dev/null); then
+            echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            echo "asset_count=${asset_count}" >> "$GITHUB_OUTPUT"
+            echo "Release ${tag} already exists with ${asset_count} asset(s); skipping release-please create path."
+          else
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
+            echo "asset_count=0" >> "$GITHUB_OUTPUT"
+            echo "Release ${tag} does not exist yet; release-please will create it."
+          fi
+
+      - uses: googleapis/release-please-action@v5
+        if: ${{ steps.release-state.outputs.release_exists != 'true' }}
+        id: release
+        with:
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-pull-request: true
+
+      - name: Trigger Release workflow
+        if: ${{ steps.release.outputs.releases_created == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "Release created, triggering cargo-dist Release workflow..."
+          echo "Tag: ${{ steps.release.outputs.tag_name }}"
+          gh workflow run release.yml \
+            --repo "${{ github.repository }}" \
+            --field "tag=${{ steps.release.outputs.tag_name }}"
+
+      # Fallback: the release may already exist because an earlier run created
+      # it before this release commit's workflow started. If assets are still
+      # missing and no Release workflow is active, dispatch cargo-dist once.
+      - name: Trigger Release workflow (existing release fallback)
+        if: >-
+          ${{
+            steps.release.outputs.releases_created != 'true' &&
+            steps.release-state.outputs.release_exists == 'true' &&
+            steps.release-state.outputs.asset_count == '0'
+          }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.release-state.outputs.tag }}"
+          if [ -z "$tag" ]; then
+            echo "::warning::No release tag available; skipping fallback dispatch."
+            exit 0
+          fi
+
+          active_release_runs="$(gh run list \
+            --repo "${{ github.repository }}" \
+            --workflow release.yml \
+            --limit 20 \
+            --json status \
+            --jq '[.[] | select(.status != "completed")] | length')"
+
+          if [ "$active_release_runs" != "0" ]; then
+            echo "Release workflow is already active (${active_release_runs} run(s)); skipping fallback dispatch for ${tag}."
+            exit 0
+          fi
+
+          echo "Release ${tag} exists without assets and no Release workflow is active. Dispatching Release workflow..."
+          gh workflow run release.yml \
+            --repo "${{ github.repository }}" \
+            --field "tag=${tag}"
+
+  # Job 2: Create/update release PRs for normal commits
+  # Skipped on release commits to prevent duplicate PRs (issue #713).
+  update-pr:
+    runs-on: ubuntu-latest
+    if: >-
+      !startsWith(github.event.head_commit.message, 'chore: release')
+    outputs:
+      releases_created: ${{ steps.release.outputs.releases_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - name: Check current main head
+        id: current-main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          current_sha="$(gh api "repos/${{ github.repository }}/git/ref/heads/main" --jq '.object.sha')"
+          echo "current_sha=${current_sha}" >> "$GITHUB_OUTPUT"
+          if [ "$current_sha" = "$GITHUB_SHA" ]; then
+            echo "is_current=true" >> "$GITHUB_OUTPUT"
+            echo "This push is the current main head (${current_sha})."
+          else
+            echo "is_current=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Skipping release-please update because this push is stale."
+            echo "Run SHA: ${GITHUB_SHA}"
+            echo "Current main: ${current_sha}"
+            {
+              echo "## Release Please update skipped"
+              echo ""
+              echo "This push run is stale; main has already advanced to \`${current_sha}\`."
+              echo "Skipping release-please prevents delayed jobs from recreating already-merged release PRs."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: googleapis/release-please-action@v5
+        if: steps.current-main.outputs.is_current == 'true'
+        id: release
+        with:
+          token: ${{ secrets.PERSONAL_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      # release-please-action can create a release here too (when it detects
+      # a just-merged release PR). Trigger cargo-dist in that case so that
+      # the subsequent `release` job isn't the sole path to Release dispatch.
+      - name: Trigger Release workflow
+        if: ${{ steps.release.outputs.releases_created == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "Release created from update-pr job, triggering cargo-dist Release workflow..."
+          echo "Tag: ${{ steps.release.outputs.tag_name }}"
+          gh workflow run release.yml \
+            --repo "${{ github.repository }}" \
+            --field "tag=${{ steps.release.outputs.tag_name }}"

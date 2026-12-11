@@ -1,0 +1,1 @@
+{"rc": 0, "stdout": "[]\n", "stderr": "", "argv": ["monica", "issue", "comment", "list", "01a0e89a-e55f-714e-87f8-caecf74ed0b5", "--roots-only", "--summary", "--compact", "--output", "json"]}

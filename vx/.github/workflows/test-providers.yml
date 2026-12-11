@@ -1,0 +1,594 @@
+# Dynamic Provider Testing Workflow
+# Automatically discovers and tests all providers without manual configuration
+# Uses `vx test --ci` for comprehensive end-to-end testing
+#
+# Key features:
+# - Dynamic provider discovery via .github/scripts/discover-providers.sh
+# - Automatic platform filtering (skips Windows-only on Linux, etc.)
+# - Smart chunking for parallel execution
+# - Weekly scheduled runs to catch upstream changes
+
+name: Test Providers
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/vx-providers/**"
+      - "crates/vx-runtime/**"
+      - "crates/vx-installer/**"
+      - "crates/vx-starlark/**"
+      - "crates/vx-star-metadata/**"
+      - "crates/vx-manifest/**"
+      - ".github/workflows/test-providers.yml"
+      - ".github/scripts/discover-providers.sh"
+      - ".github/scripts/summarize-test-results.sh"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      runtimes:
+        description: "Specific runtimes to test (comma-separated, empty for all)"
+        required: false
+        default: ""
+      skip:
+        description: "Runtimes to skip (comma-separated)"
+        required: false
+        default: ""
+      chunk_size:
+        description: "Number of runtimes per test job (default: 8)"
+        required: false
+        default: "8"
+  schedule:
+    - cron: "0 6 * * 1" # Every Monday at 6:00 UTC
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ============================================================================
+  # Stage 0: Check if relevant files changed (ensures required check always reports)
+  # ============================================================================
+  check-changes:
+    name: Check Changes
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.filter.outputs.should_run }}
+      provider_subset: ${{ steps.scope.outputs.provider_subset }}
+      changed_providers: ${{ steps.scope.outputs.changed_providers }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Detect file changes
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+          else
+            BASE="${{ github.event.before }}"
+          fi
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
+            BASE="HEAD~1"
+          fi
+          CHANGED=$(git diff --name-only "$BASE" HEAD 2>/dev/null || echo "")
+          if echo "$CHANGED" | grep -qE '^(crates/vx-(providers|runtime|installer|starlark|star-metadata|manifest)/|\.github/(workflows/test-providers\.yml|scripts/(discover-providers|summarize-test-results)\.sh))'; then
+            echo "should_run=true" >> $GITHUB_OUTPUT
+          else
+            echo "should_run=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Determine provider scope
+        id: scope
+        shell: bash
+        run: |
+          echo "provider_subset=false" >> "$GITHUB_OUTPUT"
+          echo "changed_providers=" >> "$GITHUB_OUTPUT"
+
+          if [[ "${{ github.event_name }}" != "pull_request" ]]; then
+            exit 0
+          fi
+
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+
+          mapfile -t relevant_files < <(git diff --name-only "origin/${{ github.base_ref }}"...HEAD -- \
+            'crates/vx-providers/**' \
+            'crates/vx-runtime/**' \
+            'crates/vx-installer/**' \
+            'crates/vx-starlark/**' \
+            'crates/vx-star-metadata/**' \
+            'crates/vx-manifest/**' \
+            '.github/workflows/test-providers.yml' \
+            '.github/scripts/discover-providers.sh' \
+            '.github/scripts/summarize-test-results.sh')
+
+          if [[ ${#relevant_files[@]} -eq 0 ]]; then
+            exit 0
+          fi
+
+          mapfile -t changed_providers < <(printf '%s\n' "${relevant_files[@]}" | awk -F/ '/^crates\/vx-providers\/[^/]+\// {print $3}' | sort -u)
+
+          non_provider_changes=0
+          for file in "${relevant_files[@]}"; do
+            if [[ "$file" != crates/vx-providers/* ]]; then
+              non_provider_changes=1
+              break
+            fi
+          done
+
+          echo "### Provider Scope" >> "$GITHUB_STEP_SUMMARY"
+          if [[ ${#changed_providers[@]} -gt 0 && $non_provider_changes -eq 0 ]]; then
+            changed_csv=$(printf '%s\n' "${changed_providers[@]}" | paste -sd, -)
+            echo "provider_subset=true" >> "$GITHUB_OUTPUT"
+            echo "changed_providers=$changed_csv" >> "$GITHUB_OUTPUT"
+            echo "- Mode: changed providers only" >> "$GITHUB_STEP_SUMMARY"
+            echo "- Providers: $changed_csv" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- Mode: full provider matrix" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # Build VX and discover all testable providers
+  build-and-discover:
+    name: Build & Discover
+    needs: check-changes
+    if: needs.check-changes.outputs.should_run == 'true' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: ${{ github.workspace }}/.cache/sccache
+    outputs:
+      matrix-linux: ${{ steps.discover.outputs.matrix-linux }}
+      matrix-macos: ${{ steps.discover.outputs.matrix-macos }}
+      matrix-windows: ${{ steps.discover.outputs.matrix-windows }}
+      has-linux: ${{ steps.discover.outputs.has-linux }}
+      has-macos: ${{ steps.discover.outputs.has-macos }}
+      has-windows: ${{ steps.discover.outputs.has-windows }}
+      total-runtimes: ${{ steps.discover.outputs.total-runtimes }}
+      testable-runtimes: ${{ steps.discover.outputs.testable-runtimes }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Setup Rust + sccache
+        uses: ./.github/actions/setup-rust-sccache
+        with:
+          shared-key: provider-build
+
+      - name: Build VX
+        run: cargo build --release
+
+      - name: Discover providers and generate matrix
+        id: discover
+        run: |
+          chmod +x .github/scripts/discover-providers.sh
+
+          # Build arguments
+          ARGS="--chunk-size ${{ inputs.chunk_size || '8' }}"
+          ARGS="$ARGS --output $GITHUB_OUTPUT"
+          ARGS="$ARGS --summary $GITHUB_STEP_SUMMARY"
+
+          if [ -n "${{ inputs.skip }}" ]; then
+            ARGS="$ARGS --skip '${{ inputs.skip }}'"
+          fi
+
+          if [ -n "${{ inputs.runtimes }}" ]; then
+            ARGS="$ARGS --runtimes '${{ inputs.runtimes }}'"
+          elif [ "${{ needs.check-changes.outputs.provider_subset }}" = "true" ] && [ -n "${{ needs.check-changes.outputs.changed_providers }}" ]; then
+            ARGS="$ARGS --providers '${{ needs.check-changes.outputs.changed_providers }}'"
+          fi
+
+          # Run discovery script
+          eval ".github/scripts/discover-providers.sh $ARGS"
+
+      - name: Validate provider discovery
+        shell: bash
+        run: |
+          echo "Discovered runtimes: ${{ steps.discover.outputs.total-runtimes }}"
+          echo "Testable runtimes:   ${{ steps.discover.outputs.testable-runtimes }}"
+
+          if [[ "${{ steps.discover.outputs.testable-runtimes }}" == "0" ]]; then
+            echo "No testable runtimes were discovered. Provider E2E coverage would be silently skipped." >&2
+            exit 1
+          fi
+
+      - name: Upload VX binary (Linux)
+        uses: actions/upload-artifact@v7
+        with:
+          name: vx-linux
+          path: target/release/vx
+          retention-days: 1
+
+  # Build for other platforms
+  build-macos:
+    name: Build (macOS)
+    runs-on: macos-latest
+    needs: build-and-discover
+    if: needs.build-and-discover.outputs.has-macos == 'true'
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: ${{ github.workspace }}/.cache/sccache
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Rust + sccache
+        uses: ./.github/actions/setup-rust-sccache
+        with:
+          shared-key: provider-build
+
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vx-macos
+          path: target/release/vx
+          retention-days: 1
+
+  build-windows:
+    name: Build (Windows)
+    runs-on: windows-latest
+    needs: build-and-discover
+    if: needs.build-and-discover.outputs.has-windows == 'true'
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: ${{ github.workspace }}/.cache/sccache
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup Rust + sccache
+        uses: ./.github/actions/setup-rust-sccache
+        with:
+          shared-key: provider-build
+
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vx-windows
+          path: target/release/vx.exe
+          retention-days: 1
+
+  # Test on Linux
+  test-linux:
+    name: Test Linux (${{ matrix.chunk }})
+    runs-on: ubuntu-latest
+    needs: build-and-discover
+    if: needs.build-and-discover.outputs.has-linux == 'true'
+    timeout-minutes: 45
+    env:
+      VX_TEST_ROOT: ${{ github.workspace }}/.cache/vx-provider-linux
+      VX_HOME: ${{ github.workspace }}/.cache/vx-provider-linux
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: ${{ fromJSON(needs.build-and-discover.outputs.matrix-linux) }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download VX binary
+        uses: actions/download-artifact@v8
+        with:
+          name: vx-linux
+          path: ./bin
+
+      - name: Make binary executable
+        run: chmod +x ./bin/vx
+
+      - name: Cache VX runtime store
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.VX_TEST_ROOT }}
+          key: ${{ runner.os }}-vx-provider-e2e-${{ hashFiles('Cargo.lock', '.github/workflows/test-providers.yml', '.github/scripts/discover-providers.sh', 'crates/vx-providers/**/provider.star', 'crates/vx-runtime/**', 'crates/vx-installer/**', 'crates/vx-starlark/**', 'crates/vx-star-metadata/**', 'crates/vx-manifest/**') }}-${{ strategy.job-index }}
+          restore-keys: |
+            ${{ runner.os }}-vx-provider-e2e-
+
+      - name: Test providers
+        run: |
+          echo "Testing providers: ${{ matrix.chunk }}"
+          # Pre-install uv so pip packages (pre-commit, rez, meson) can use it.
+          ./bin/vx install uv --force
+
+          set +e
+          ./bin/vx test --ci --ci-runtimes "${{ matrix.chunk }}" --vx-root "$VX_TEST_ROOT" --keep-going --verbose --json > test-report.json
+          status=$?
+          cat test-report.json
+
+          if [[ $status -ne 0 ]]; then
+            ./bin/vx test --ci --ci-runtimes "${{ matrix.chunk }}" --vx-root "$VX_TEST_ROOT" --keep-going --detailed || true
+          fi
+
+          exit $status
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_LOG: warn,vx_installer=info
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-linux-${{ strategy.job-index }}
+          path: test-report.json
+          retention-days: 7
+
+  # Test on macOS
+  test-macos:
+    name: Test macOS (${{ matrix.chunk }})
+    runs-on: macos-latest
+    needs: [build-and-discover, build-macos]
+    if: needs.build-and-discover.outputs.has-macos == 'true'
+    timeout-minutes: 45
+    env:
+      VX_TEST_ROOT: ${{ github.workspace }}/.cache/vx-provider-macos
+      VX_HOME: ${{ github.workspace }}/.cache/vx-provider-macos
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: ${{ fromJSON(needs.build-and-discover.outputs.matrix-macos) }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download VX binary
+        uses: actions/download-artifact@v8
+        with:
+          name: vx-macos
+          path: ./bin
+
+      - name: Make binary executable
+        run: chmod +x ./bin/vx
+
+      - name: Cache VX runtime store
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.VX_TEST_ROOT }}
+          key: ${{ runner.os }}-vx-provider-e2e-${{ hashFiles('Cargo.lock', '.github/workflows/test-providers.yml', '.github/scripts/discover-providers.sh', 'crates/vx-providers/**/provider.star', 'crates/vx-runtime/**', 'crates/vx-installer/**', 'crates/vx-starlark/**', 'crates/vx-star-metadata/**', 'crates/vx-manifest/**') }}-${{ strategy.job-index }}
+          restore-keys: |
+            ${{ runner.os }}-vx-provider-e2e-
+
+      - name: Test providers
+        run: |
+          echo "Testing providers: ${{ matrix.chunk }}"
+          # Pre-install uv so pip packages (pre-commit, rez, meson) can use it.
+          ./bin/vx install uv --force
+
+          set +e
+          ./bin/vx test --ci --ci-runtimes "${{ matrix.chunk }}" --vx-root "$VX_TEST_ROOT" --keep-going --verbose --json > test-report.json
+          status=$?
+          cat test-report.json
+
+          if [[ $status -ne 0 ]]; then
+            ./bin/vx test --ci --ci-runtimes "${{ matrix.chunk }}" --vx-root "$VX_TEST_ROOT" --keep-going --detailed || true
+          fi
+
+          exit $status
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_LOG: warn,vx_installer=info
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-macos-${{ strategy.job-index }}
+          path: test-report.json
+          retention-days: 7
+
+  # Test on Windows
+
+  test-windows:
+    name: Test Windows (${{ matrix.chunk }})
+    runs-on: windows-latest
+    needs: [build-and-discover, build-windows]
+    if: needs.build-and-discover.outputs.has-windows == 'true'
+    timeout-minutes: 45
+    env:
+      VX_TEST_ROOT: ${{ github.workspace }}\.cache\vx-provider-windows
+      VX_HOME: ${{ github.workspace }}\.cache\vx-provider-windows
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: ${{ fromJSON(needs.build-and-discover.outputs.matrix-windows) }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download VX binary
+        uses: actions/download-artifact@v8
+        with:
+          name: vx-windows
+          path: ./bin
+
+      - name: Cache VX runtime store
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.VX_TEST_ROOT }}
+          key: ${{ runner.os }}-vx-provider-e2e-${{ hashFiles('Cargo.lock', '.github/workflows/test-providers.yml', '.github/scripts/discover-providers.sh', 'crates/vx-providers/**/provider.star', 'crates/vx-runtime/**', 'crates/vx-installer/**', 'crates/vx-starlark/**', 'crates/vx-star-metadata/**', 'crates/vx-manifest/**') }}-${{ strategy.job-index }}
+          restore-keys: |
+            ${{ runner.os }}-vx-provider-e2e-
+
+      - name: Test providers
+        run: |
+          echo "Testing providers: ${{ matrix.chunk }}"
+          # Pre-install uv so pip packages (pre-commit, rez, meson) can use it.
+          .\bin\vx.exe install uv --force
+
+          .\bin\vx.exe test --ci --ci-runtimes "${{ matrix.chunk }}" --vx-root "$env:VX_TEST_ROOT" --keep-going --verbose --json > test-report.json
+          $status = $LASTEXITCODE
+          if (Test-Path test-report.json) { Get-Content test-report.json }
+
+          if ($status -ne 0) {
+            .\bin\vx.exe test --ci --ci-runtimes "${{ matrix.chunk }}" --vx-root "$env:VX_TEST_ROOT" --keep-going --detailed
+          }
+
+          exit $status
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUST_LOG: warn,vx_installer=info
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: report-windows-${{ strategy.job-index }}
+          path: test-report.json
+          retention-days: 7
+
+  # Quick smoke test for PRs (run subset of essential providers)
+  quick-test:
+    name: Quick Smoke Test
+    runs-on: ubuntu-latest
+    needs: [check-changes, build-and-discover]
+    if: github.event_name == 'pull_request' && needs.check-changes.outputs.should_run == 'true' && needs.check-changes.outputs.provider_subset != 'true'
+    timeout-minutes: 15
+    env:
+      VX_TEST_ROOT: ${{ github.workspace }}/.cache/vx-quick
+      VX_HOME: ${{ github.workspace }}/.cache/vx-quick
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download VX binary
+        uses: actions/download-artifact@v8
+        with:
+          name: vx-linux
+          path: ./bin
+
+      - name: Make binary executable
+        run: chmod +x ./bin/vx
+
+      - name: Cache VX runtime store
+        uses: actions/cache@v5
+        with:
+          path: ${{ env.VX_TEST_ROOT }}
+          key: ${{ runner.os }}-vx-provider-quick-${{ hashFiles('Cargo.lock', '.github/workflows/test-providers.yml', '.github/scripts/discover-providers.sh', 'crates/vx-providers/**/provider.star', 'crates/vx-runtime/**', 'crates/vx-installer/**', 'crates/vx-starlark/**', 'crates/vx-star-metadata/**', 'crates/vx-manifest/**') }}
+          restore-keys: |
+            ${{ runner.os }}-vx-provider-quick-
+
+      - name: Quick provider test
+        run: |
+          # Test essential providers for fast PR feedback when shared runtime logic changes
+          ./bin/vx test --ci --ci-runtimes node,go,uv,just,python --vx-root "$VX_TEST_ROOT" --verbose
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Summary job
+  summary:
+    name: Test Summary
+    runs-on: ubuntu-latest
+    needs: [test-linux, test-macos, test-windows]
+    if: always() && (needs.test-linux.result != 'skipped' || needs.test-macos.result != 'skipped' || needs.test-windows.result != 'skipped')
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download all reports
+        uses: actions/download-artifact@v8
+        with:
+          pattern: report-*
+          merge-multiple: false
+
+      - name: Generate summary
+        run: |
+          chmod +x .github/scripts/summarize-test-results.sh
+          .github/scripts/summarize-test-results.sh \
+            --reports-dir . \
+            --summary "$GITHUB_STEP_SUMMARY" \
+            --fail-on-error
+
+  provider-success:
+    name: Provider Success
+    runs-on: ubuntu-latest
+    needs:
+      - check-changes
+      - build-and-discover
+      - build-macos
+      - build-windows
+      - test-linux
+      - test-macos
+      - test-windows
+      - quick-test
+      - summary
+    if: always()
+
+    steps:
+      - name: Check provider workflow results
+        shell: bash
+        run: |
+          echo "## Provider Workflow Results" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
+          # If no relevant files changed, all jobs are skipped — that's a pass
+          if [[ "${{ needs.check-changes.outputs.should_run }}" != "true" && "${{ github.event_name }}" != "workflow_dispatch" && "${{ github.event_name }}" != "schedule" ]]; then
+            echo "No relevant files changed — skipping provider tests" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          failed=0
+          any_matrix=0
+
+          check_job() {
+            local job_name="$1"
+            local result="$2"
+
+            if [[ "$result" == "success" ]]; then
+              echo "- ✅$job_name" >> "$GITHUB_STEP_SUMMARY"
+            elif [[ "$result" == "skipped" ]]; then
+              echo "- ⏭️ $job_name (skipped)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- ❌$job_name ($result)" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+          }
+
+          check_job "build-and-discover" "${{ needs.build-and-discover.result }}"
+
+          if [[ "${{ needs.build-and-discover.outputs.testable-runtimes }}" == "0" ]]; then
+            echo "- ❌no testable runtimes discovered" >> "$GITHUB_STEP_SUMMARY"
+            failed=1
+          fi
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Matrix Jobs" >> "$GITHUB_STEP_SUMMARY"
+          check_job "build-macos" "${{ needs.build-macos.result }}"
+          check_job "build-windows" "${{ needs.build-windows.result }}"
+          check_job "test-linux" "${{ needs.test-linux.result }}"
+          check_job "test-macos" "${{ needs.test-macos.result }}"
+          check_job "test-windows" "${{ needs.test-windows.result }}"
+
+          for result in "${{ needs.test-linux.result }}" "${{ needs.test-macos.result }}" "${{ needs.test-windows.result }}"; do
+            if [[ "$result" != "skipped" ]]; then
+              any_matrix=1
+              break
+            fi
+          done
+
+          if [[ $any_matrix -eq 0 ]]; then
+            echo "- ❌all provider matrix jobs were skipped" >> "$GITHUB_STEP_SUMMARY"
+            failed=1
+          fi
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Fast Feedback" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            check_job "quick-test" "${{ needs.quick-test.result }}"
+          else
+            echo "- ⏭️ quick-test (pull_request only)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ $any_matrix -eq 1 ]]; then
+            check_job "summary" "${{ needs.summary.result }}"
+          else
+            echo "- ⏭️ summary (no matrix jobs ran)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [[ $failed -eq 1 ]]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "❌**Provider workflow failed**" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "✅**Provider workflow passed**" >> "$GITHUB_STEP_SUMMARY"
