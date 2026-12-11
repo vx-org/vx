@@ -415,7 +415,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup vx
-        uses: vx-org/vx@main
+        uses: loonghao/vx@main
 
       - name: Install tools
         run: |

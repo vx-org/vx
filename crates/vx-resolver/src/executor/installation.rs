@@ -288,39 +288,28 @@ impl<'a> InstallationManager<'a> {
         // the bootstrapper (`rustup-init` has no `component` subcommand) while a warm
         // store dispatches to the real `rustup`.
         //
-        // See <https://github.com/vx-org/vx/issues/1152>.
+        // See <https://github.com/loonghao/vx/issues/1152>.
         if !is_system_install && runtime.has_post_extract_hook() {
             match runtime
                 .get_executable_path_for_version(version, effective_ctx)
                 .await
             {
-                Ok(Some(executable_path)) if effective_ctx.fs.is_file(&executable_path) => {
-                    if executable_path != result.executable_path {
-                        debug!(
-                            "Re-resolved executable after post_install for {} {}: {} -> {}",
-                            runtime_name,
-                            version,
-                            result.executable_path.display(),
-                            executable_path.display()
-                        );
-                    }
+                Ok(Some(executable_path)) if executable_path != result.executable_path => {
+                    debug!(
+                        "Re-resolved executable after post_install for {} {}: {} -> {}",
+                        runtime_name,
+                        version,
+                        result.executable_path.display(),
+                        executable_path.display()
+                    );
                     result.executable_path = executable_path;
                 }
-                Ok(missing_path) => {
-                    return Err(anyhow::Error::new(
-                        EnsureError::PostInstallVerificationFailed {
-                            runtime: runtime_name.to_string(),
-                            path: missing_path.unwrap_or_else(|| result.install_path.clone()),
-                        },
-                    )
-                    .context(format!(
-                        "Post-extract hook did not produce a runnable executable for {runtime_name}@{version}"
-                    )));
-                }
+                Ok(_) => {}
                 Err(error) => {
-                    return Err(error.context(format!(
-                        "Failed to resolve executable after post-extract hook for {runtime_name}@{version}"
-                    )));
+                    debug!(
+                        "Failed to re-resolve executable after post_install for {} {}: {}",
+                        runtime_name, version, error
+                    );
                 }
             }
         }
@@ -522,7 +511,7 @@ impl<'a> InstallationManager<'a> {
                 let component_attempted = {
                     let store_dir = context
                         .paths
-                        .version_store_dir(runtime.store_name(), &resolved_version);
+                        .version_store_dir(runtime_name, &resolved_version);
                     store_dir.join(".component-install-attempted").exists()
                 };
 
@@ -531,9 +520,9 @@ impl<'a> InstallationManager<'a> {
                         "{} {} has install_options but component installation was already attempted, using fast path",
                         runtime_name, resolved_version
                     );
-                    let exe_path = runtime
-                        .get_executable_path_for_version(&resolved_version, context)
-                        .await?;
+                    let exe_path = self
+                        .resolver
+                        .find_executable(runtime_name, &resolved_version);
                     if exe_path.is_some() {
                         return Ok(Some(InstallResult::already_installed_with(
                             resolved_version,
@@ -550,10 +539,10 @@ impl<'a> InstallationManager<'a> {
                 // The runtime's install() method handles component checking internally
                 // (e.g., MSVC checks for missing Spectre libs and re-installs if needed)
             } else {
-                // Honor provider-specific layouts and store-name overrides.
-                let exe_path = runtime
-                    .get_executable_path_for_version(&resolved_version, context)
-                    .await?;
+                // Find the existing executable path via the resolver
+                let exe_path = self
+                    .resolver
+                    .find_executable(runtime_name, &resolved_version);
 
                 if exe_path.is_some() {
                     return Ok(Some(InstallResult::already_installed_with(

@@ -1,0 +1,301 @@
+name: Package Managers
+
+# Publish to various package managers using pre-built artifacts
+# Downloads binaries from GitHub Release
+# No building - only packaging and distribution
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish (e.g., v1.0.0)"
+        required: true
+        type: string
+      force_run:
+        description: "Force run even if Release workflow failed"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  # Only run if the Release workflow was successful or forced
+  check-release:
+    runs-on: ubuntu-latest
+    if: github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch'
+    outputs:
+      should-publish: ${{ steps.check.outputs.should-publish }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Debug workflow event
+
+        run: |
+          echo "Event name: ${{ github.event_name }}"
+          echo "Workflow run conclusion: ${{ github.event.workflow_run.conclusion }}"
+          echo "Workflow run head branch: ${{ github.event.workflow_run.head_branch }}"
+          echo "Force run input: ${{ github.event.inputs.force_run }}"
+
+      - name: Check if should publish
+        id: check
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "Manual dispatch - will publish"
+            echo "should-publish=true" >> $GITHUB_OUTPUT
+          elif [[ "${{ github.event.inputs.force_run }}" == "true" ]]; then
+            echo "Force run enabled - will publish"
+            echo "should-publish=true" >> $GITHUB_OUTPUT
+          elif [[ "${{ github.event.workflow_run.conclusion }}" == "success" ]]; then
+            echo "Release workflow successful - will publish"
+            echo "should-publish=true" >> $GITHUB_OUTPUT
+          else
+            echo "Release workflow failed or conditions not met - will not publish"
+            echo "should-publish=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Download release tag artifact
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-tag
+          path: .
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - name: Get version
+        id: version
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "version=${{ github.event.inputs.version }}" >> $GITHUB_OUTPUT
+          else
+            version=$(cat release-tag.txt)
+            echo "version=$version" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Verify GitHub Release exists
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          echo "Checking if GitHub Release exists for version: $version"
+
+          # Check if release exists
+          release_url="https://api.github.com/repos/loonghao/vx/releases/tags/$version"
+          if curl -s -f -H "Accept: application/vnd.github.v3+json" "$release_url" > /dev/null; then
+            echo "�?GitHub Release found for $version"
+
+            # List available assets
+            echo "📦 Available release assets:"
+            curl -s -H "Accept: application/vnd.github.v3+json" "$release_url" | \
+              jq -r '.assets[] | "  - \(.name) (\(.size) bytes)"'
+          else
+            echo "�?GitHub Release not found for $version"
+            echo "Please ensure the Release workflow completed successfully"
+            exit 1
+          fi
+
+  # Publish to Chocolatey
+
+  # Downloads release assets and creates Chocolatey package
+  publish-chocolatey:
+    needs: check-release
+    runs-on: windows-latest
+    if: needs.check-release.outputs.should-publish == 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download Windows binary from release
+        run: |
+          # Download pre-built binary from GitHub Release (cargo-dist artifact naming)
+          $version = "${{ needs.check-release.outputs.version }}"
+
+          $downloadUrl = "https://github.com/loonghao/vx/releases/download/$version/vx-x86_64-pc-windows-msvc.zip"
+          Write-Host "Downloading from: $downloadUrl"
+          Invoke-WebRequest -Uri $downloadUrl -OutFile "vx-windows.zip" -ErrorAction Stop
+          Write-Host "Downloaded zip size: $((Get-Item vx-windows.zip).Length) bytes"
+
+          # Extract the exe from zip (cargo-dist archives contain a top-level directory)
+          Expand-Archive -Path "vx-windows.zip" -DestinationPath "." -Force
+
+          # Find the vx.exe file (it will be in a subdirectory)
+          $exeFile = Get-ChildItem -Recurse -Name "vx.exe" | Select-Object -First 1
+          if ($exeFile) {
+            Copy-Item $exeFile "vx.exe"
+            Write-Host "Extracted vx.exe size: $((Get-Item vx.exe).Length) bytes"
+          } else {
+            Write-Host "vx.exe not found in the zip file"
+            Write-Host "Contents of zip:"
+            Get-ChildItem -Recurse | ForEach-Object { Write-Host "  - $($_.FullName)" }
+            exit 1
+          }
+
+      - name: Create Chocolatey package
+        run: |
+          $version = "${{ needs.check-release.outputs.version }}"
+
+          # Create chocolatey package structure
+          New-Item -ItemType Directory -Force -Path "chocolatey/tools"
+          Copy-Item "vx.exe" "chocolatey/tools/"
+
+          # Update nuspec file with current version
+          $nuspecContent = Get-Content "chocolatey/vx.nuspec" -Raw
+          $nuspecContent = $nuspecContent -replace "{{VERSION}}", $version.TrimStart('v')
+          $nuspecContent = $nuspecContent -replace "{{RELEASE_NOTES}}", "See https://github.com/loonghao/vx/releases/tag/$version"
+          Set-Content "chocolatey/vx.nuspec" $nuspecContent
+
+          # Build package
+          choco pack chocolatey/vx.nuspec --outputdirectory .
+
+          Write-Host "Created Chocolatey package for version $version"
+          Get-ChildItem *.nupkg | ForEach-Object { Write-Host "Package: $($_.Name)" }
+
+      - name: Publish to Chocolatey
+        run: |
+          $nupkgFile = Get-ChildItem *.nupkg | Select-Object -First 1
+          if ($nupkgFile) {
+            Write-Host "Publishing $($nupkgFile.Name) to Chocolatey..."
+            choco push $nupkgFile.Name --source https://push.chocolatey.org/ --api-key ${{ secrets.CHOCOLATEY_API_KEY }}
+          } else {
+            Write-Host "No .nupkg file found!"
+            exit 1
+          }
+
+  # NOTE: Homebrew publishing is handled by cargo-dist's publish-homebrew-formula job
+  # in release.yml. No custom Homebrew job needed here.
+
+  # Publish to Scoop (Custom implementation)
+  publish-scoop:
+    needs: check-release
+    runs-on: ubuntu-latest
+    if: needs.check-release.outputs.should-publish == 'true'
+    steps:
+      - name: Generate and push Scoop manifest
+        env:
+          GITHUB_TOKEN: ${{ secrets.SCOOP_BUCKET_GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ needs.check-release.outputs.version }}"
+          # Remove 'v' prefix for version number
+          VERSION_NUM="${VERSION#v}"
+
+          echo "Generating Scoop manifest for version: $VERSION_NUM"
+
+          # Download SHA256 checksums from release
+          BASE_URL="https://github.com/loonghao/vx/releases/download/${VERSION}"
+
+          # Get SHA256 for Windows x64
+          WIN_X64_SHA256=$(curl -sL "${BASE_URL}/vx-x86_64-pc-windows-msvc.zip.sha256" | awk '{print $1}')
+          # Get SHA256 for Windows ARM64
+          WIN_ARM64_SHA256=$(curl -sL "${BASE_URL}/vx-aarch64-pc-windows-msvc.zip.sha256" | awk '{print $1}')
+
+          echo "Windows x64 SHA256: $WIN_X64_SHA256"
+          echo "Windows ARM64 SHA256: $WIN_ARM64_SHA256"
+
+          # Validate checksums
+          if [[ -z "$WIN_X64_SHA256" || "$WIN_X64_SHA256" == "null" ]]; then
+            echo "Failed to get Windows x64 SHA256"
+            exit 1
+          fi
+
+          # Create Scoop manifest
+          cat > vx.json << EOF
+          {
+              "version": "${VERSION_NUM}",
+              "description": "Universal development tool manager - run any dev tool with automatic runtime management",
+              "homepage": "https://github.com/loonghao/vx",
+              "license": "MIT",
+              "architecture": {
+                  "64bit": {
+                      "url": "${BASE_URL}/vx-x86_64-pc-windows-msvc.zip",
+                      "hash": "${WIN_X64_SHA256}"
+                  },
+                  "arm64": {
+                      "url": "${BASE_URL}/vx-aarch64-pc-windows-msvc.zip",
+                      "hash": "${WIN_ARM64_SHA256}"
+                  }
+              },
+              "bin": "vx.exe",
+              "checkver": "github",
+              "autoupdate": {
+                  "architecture": {
+                      "64bit": {
+                          "url": "https://github.com/loonghao/vx/releases/download/v\$version/vx-x86_64-pc-windows-msvc.zip"
+                      },
+                      "arm64": {
+                          "url": "https://github.com/loonghao/vx/releases/download/v\$version/vx-aarch64-pc-windows-msvc.zip"
+                      }
+                  }
+              }
+          }
+          EOF
+
+          echo "Generated manifest:"
+          cat vx.json
+
+          # Clone the scoop bucket repo and update
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Clean token to remove any newlines
+          CLEAN_TOKEN=$(echo "$GITHUB_TOKEN" | tr -d '\n\r')
+          git clone "https://x-access-token:${CLEAN_TOKEN}@github.com/loonghao/scoop-vx.git" scoop-bucket
+          cd scoop-bucket
+
+          # Create bucket directory if not exists
+          mkdir -p bucket
+
+          # Copy manifest to bucket
+          cp ../vx.json bucket/vx.json
+
+          # Commit and push
+          git add .
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Update vx to ${VERSION_NUM}"
+            git push
+            echo "Successfully updated Scoop bucket"
+          fi
+
+  # Summary job
+  publish-summary:
+    needs: [check-release, publish-chocolatey, publish-scoop]
+    runs-on: ubuntu-latest
+    if: always() && needs.check-release.outputs.should-publish == 'true'
+    steps:
+      - name: Publish Summary
+        run: |
+          VERSION="${{ needs.check-release.outputs.version }}"
+
+          echo "## 📦 Package Manager Publishing Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Version:** ${VERSION}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Package Manager | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|-----------------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| 🪟 WinGet | (handled by release workflow) |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🍫 Chocolatey | ${{ needs.publish-chocolatey.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🍺 Homebrew | (handled by cargo-dist) |" >> $GITHUB_STEP_SUMMARY
+          echo "| 🥄 Scoop | ${{ needs.publish-scoop.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Installation Commands" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo '```bash' >> $GITHUB_STEP_SUMMARY
+          echo "# Windows (WinGet)" >> $GITHUB_STEP_SUMMARY
+          echo "winget install loonghao.vx" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "# Windows (Chocolatey)" >> $GITHUB_STEP_SUMMARY
+          echo "choco install vx" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "# Windows (Scoop)" >> $GITHUB_STEP_SUMMARY
+          echo "scoop bucket add vx https://github.com/loonghao/scoop-vx" >> $GITHUB_STEP_SUMMARY
+          echo "scoop install vx" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "# macOS/Linux (Homebrew)" >> $GITHUB_STEP_SUMMARY
+          echo "brew install loonghao/vx/vx" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "# Rust (Cargo)" >> $GITHUB_STEP_SUMMARY
+          echo "cargo install vx" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY

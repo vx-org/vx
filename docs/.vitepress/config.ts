@@ -26,7 +26,6 @@ const enSidebar = {
         { text: 'Direct Execution', link: '/guide/direct-execution' },
         { text: 'Version Management', link: '/guide/version-management' },
         { text: 'Configuration', link: '/guide/configuration' },
-        { text: 'Tool Pin Baseline', link: '/guide/tool-pin-baseline' },
         { text: 'Enhanced Scripts', link: '/guide/enhanced-scripts' },
         { text: 'Shell Integration', link: '/guide/shell-integration' }
       ]
@@ -202,7 +201,6 @@ const zhSidebar = {
         { text: '直接执行', link: '/zh/guide/direct-execution' },
         { text: '版本管理', link: '/zh/guide/version-management' },
         { text: '配置', link: '/zh/guide/configuration' },
-        { text: '工具版本 Pin 基线', link: '/zh/guide/tool-pin-baseline' },
         { text: '增强脚本系统', link: '/zh/guide/enhanced-scripts' },
         { text: 'Shell 集成', link: '/zh/guide/shell-integration' }
       ]
@@ -392,13 +390,13 @@ export default defineConfig({
               { text: '常见问题', link: '/zh/appendix/faq' },
               { text: '故障排除', link: '/zh/appendix/troubleshooting' },
               { text: '贡献指南', link: '/zh/advanced/contributing' },
-              { text: '更新日志', link: 'https://github.com/vx-org/vx/releases' }
+              { text: '更新日志', link: 'https://github.com/loonghao/vx/releases' }
             ]
           }
         ],
         sidebar: zhSidebar,
         editLink: {
-          pattern: 'https://github.com/vx-org/vx/edit/main/docs/:path',
+          pattern: 'https://github.com/loonghao/vx/edit/main/docs/:path',
           text: '在 GitHub 上编辑此页'
         },
         footer: {
@@ -439,7 +437,7 @@ export default defineConfig({
           { text: 'FAQ', link: '/appendix/faq' },
           { text: 'Troubleshooting', link: '/appendix/troubleshooting' },
           { text: 'Contributing', link: '/advanced/contributing' },
-          { text: 'Changelog', link: 'https://github.com/vx-org/vx/releases' }
+          { text: 'Changelog', link: 'https://github.com/loonghao/vx/releases' }
         ]
       }
     ],
@@ -447,7 +445,7 @@ export default defineConfig({
     sidebar: enSidebar,
 
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/vx-org/vx' }
+      { icon: 'github', link: 'https://github.com/loonghao/vx' }
     ],
 
     footer: {
@@ -460,7 +458,7 @@ export default defineConfig({
     },
 
     editLink: {
-      pattern: 'https://github.com/vx-org/vx/edit/main/docs/:path',
+      pattern: 'https://github.com/loonghao/vx/edit/main/docs/:path',
       text: 'Edit this page on GitHub'
     }
   }

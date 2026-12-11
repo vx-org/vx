@@ -1,0 +1,62 @@
+# vx Docker image using pre-built binary
+# This Dockerfile is used by CI to create images from release binaries
+#
+# We use Ubuntu 24.04 (Noble) for glibc 2.39 compatibility:
+# - vx is compiled with glibc 2.39 (Ubuntu 24.04 runner)
+# - All tools installed by vx (node, uv, python, etc.) use glibc binaries
+# - No libc compatibility issues - everything works out of the box
+#
+# Note: Alpine was rejected (musl incompatible), Debian Bookworm rejected (glibc 2.36 too old)
+
+FROM ubuntu:26.04
+
+LABEL org.opencontainers.image.title="vx"
+LABEL org.opencontainers.image.description="Universal version manager for developer tools"
+LABEL org.opencontainers.image.url="https://github.com/loonghao/vx"
+LABEL org.opencontainers.image.source="https://github.com/loonghao/vx"
+LABEL org.opencontainers.image.vendor="loonghao"
+LABEL org.opencontainers.image.licenses="MIT"
+
+# Install runtime dependencies
+# Using apt-get with proper cleanup for smaller image size
+# libatomic1 is required by Node.js and other tools
+#
+# Switch to azure.archive.ubuntu.com first — GitHub Actions runs on Azure
+# infrastructure so this mirror is co-located and far more reliable than
+# the default archive.ubuntu.com (which is in the UK and frequently times out
+# from Azure US-East runners). Ubuntu 24.04 uses DEB822 format.
+RUN sed -i \
+        's|http://archive.ubuntu.com|http://azure.archive.ubuntu.com|g; \
+         s|http://security.ubuntu.com|http://azure.archive.ubuntu.com|g' \
+        /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true \
+    && apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    curl \
+    libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create non-root user (use different UID/GID to avoid conflicts with existing ubuntu user)
+RUN groupadd -g 1001 vx && \
+    useradd -m -s /bin/bash -u 1001 -g vx vx
+
+# Copy pre-built binary (passed via build context)
+# This should be a gnu-compiled binary for glibc compatibility
+COPY vx /usr/local/bin/vx
+
+# Ensure binary is executable
+RUN chmod +x /usr/local/bin/vx
+
+# Create vx directories
+RUN mkdir -p /home/vx/.vx && \
+    chown -R vx:vx /home/vx
+
+# Verify binary can be executed
+RUN /usr/local/bin/vx --version
+
+# Switch to non-root user
+USER vx
+WORKDIR /home/vx
+
+ENTRYPOINT ["/usr/local/bin/vx"]
+CMD ["--help"]

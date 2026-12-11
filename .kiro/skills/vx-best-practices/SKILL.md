@@ -108,7 +108,7 @@ Use the vx GitHub Action:
 
 ```yaml
 # .github/workflows/ci.yml
-- uses: vx-org/vx@main
+- uses: loonghao/vx@main
   with:
     setup: 'true'
     cache: 'true'

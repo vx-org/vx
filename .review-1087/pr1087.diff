@@ -1,0 +1,908 @@
+diff --git a/crates/vx-cli/src/commands/dev/export.rs b/crates/vx-cli/src/commands/dev/export.rs
+index b43ee43e8..1d7c81df7 100644
+--- a/crates/vx-cli/src/commands/dev/export.rs
++++ b/crates/vx-cli/src/commands/dev/export.rs
+@@ -2,6 +2,7 @@
+ 
+ use crate::commands::dev::tools::get_registry;
+ use crate::commands::setup::ConfigView;
++use crate::commands::tool_paths::build_runtime_spec;
+ use anyhow::Result;
+ use std::collections::HashMap;
+ use std::env;
+@@ -83,6 +84,10 @@ pub async fn handle_export(config: &ConfigView, format: Option<String>) -> Resul
+ /// - PowerShell: `Invoke-Expression (vx env --export --format powershell)`
+ /// - GitHub Actions: `vx env --export --format github >> $GITHUB_ENV`
+ pub async fn generate_env_export(config: &ConfigView, format: ExportFormat) -> Result<String> {
++    // System tool detection reads the Starlark provider handles, which are
++    // registered lazily. Make sure they are available before resolving tools.
++    crate::registry::ensure_provider_metadata_initialized().await;
++
+     // Merge env from vx.toml with setenv from settings
+     let mut env_vars = config.env.clone();
+     env_vars.extend(config.setenv.clone());
+@@ -93,48 +98,17 @@ pub async fn generate_env_export(config: &ConfigView, format: ExportFormat) -> R
+     // Create RuntimeSpecs with proper bin directories from runtime providers
+     let mut tool_specs = Vec::new();
+     for (tool_name, version) in &config.tools {
+-        // Find the runtime for this tool to get bin directories
+-        let (bin_dirs, resolved_bin_dir) =
+-            if let Some(provider) = registry.providers().iter().find(|p| p.supports(tool_name)) {
+-                if let Some(runtime) = provider.get_runtime(tool_name) {
+-                    // Call prepare_environment to get runtime-specific environment variables
+-                    if let Ok(runtime_env) = runtime.prepare_environment(version, &context).await {
+-                        // Merge runtime-specific environment variables (e.g., MSVC's INCLUDE, LIB)
+-                        for (key, value) in runtime_env {
+-                            env_vars.insert(key, value);
+-                        }
+-                    }
+-
+-                    // Try to get the resolved bin directory from the runtime
+-                    let resolved = if let Ok(Some(exe_path)) = runtime
+-                        .get_executable_path_for_version(version, &context)
+-                        .await
+-                    {
+-                        // Get the parent directory of the executable as the bin directory
+-                        exe_path.parent().map(|p| p.to_path_buf())
+-                    } else {
+-                        None
+-                    };
+-
+-                    let dirs = runtime
+-                        .possible_bin_dirs()
+-                        .into_iter()
+-                        .map(|s| s.to_string())
+-                        .collect();
+-                    (dirs, resolved)
+-                } else {
+-                    (vec!["bin".to_string()], None)
+-                }
+-            } else {
+-                (vec!["bin".to_string()], None)
+-            };
+-
+-        let mut spec =
+-            vx_env::RuntimeSpec::with_bin_dirs(tool_name.clone(), version.clone(), bin_dirs);
+-        if let Some(bin_dir) = resolved_bin_dir {
+-            spec = spec.set_resolved_bin_dir(bin_dir);
++        // Merge runtime-specific environment variables (e.g., MSVC's INCLUDE, LIB)
++        if let Some(provider) = registry.providers().iter().find(|p| p.supports(tool_name))
++            && let Some(runtime) = provider.get_runtime(tool_name)
++            && let Ok(runtime_env) = runtime.prepare_environment(version, &context).await
++        {
++            for (key, value) in runtime_env {
++                env_vars.insert(key, value);
++            }
+         }
+-        tool_specs.push(spec);
++
++        tool_specs.push(build_runtime_spec(&registry, &context, tool_name, version).await);
+     }
+ 
+     // Build environment using ToolEnvironment
+diff --git a/crates/vx-cli/src/commands/dev/handler.rs b/crates/vx-cli/src/commands/dev/handler.rs
+index 18e0faf86..2b968c15e 100644
+--- a/crates/vx-cli/src/commands/dev/handler.rs
++++ b/crates/vx-cli/src/commands/dev/handler.rs
+@@ -7,17 +7,23 @@ use super::shell::spawn_dev_shell;
+ use super::tools::get_registry;
+ use crate::commands::common::load_config_view_cwd;
+ use crate::commands::setup::ConfigView;
++use crate::commands::tool_paths::build_runtime_spec;
+ use crate::ui::UI;
+ use anyhow::{Context, Result};
+ use std::collections::{HashMap, HashSet, VecDeque};
+ use std::env;
+ use std::process::Command;
+-use vx_env::{RuntimeSpec, ToolEnvironment};
++use vx_env::ToolEnvironment;
+ use vx_starlark::handle::global_registry;
+ use vx_starlark::provider::{EnvOp, apply_env_ops};
+ 
+ /// Handle dev command with Args
+ pub async fn handle(args: &Args) -> Result<()> {
++    // Populate the Starlark provider handles used for dep expansion (Phase 1),
++    // env ops (Phase 2) and system tool detection. The registry is built lazily
++    // and `vx dev` never triggered it, so every lookup silently found nothing.
++    ensure_starlark_handles().await;
++
+     // Use common configuration loading
+     let (config_path, mut config) = load_config_view_cwd()?;
+ 
+@@ -88,6 +94,19 @@ pub async fn handle(args: &Args) -> Result<()> {
+     Ok(())
+ }
+ 
++/// Register the Starlark provider handles before resolving any tool.
++///
++/// `vx dev` reads a tool's `deps()` and `environment()` through the global
++/// Starlark handle registry (`vx_starlark::handle::global_registry`), which is
++/// populated lazily on first use. Commands like `vx run` and `vx where` trigger
++/// that initialization, but `vx dev` did not — so the registry was empty here,
++/// dependency expansion found no handles, env ops were never collected, and
++/// tools that only exist outside the vx store (`cl`, `clang-cl`) stayed off
++/// PATH.
++async fn ensure_starlark_handles() {
++    crate::registry::ensure_provider_metadata_initialized().await;
++}
++
+ /// Build environment variables for the dev shell.
+ ///
+ /// Implements rez-style dependency resolution:
+@@ -287,6 +306,10 @@ async fn build_dev_environment(
+         }
+     }
+ 
++    // Release the Starlark registry guard: Phase 4 resolves tools through
++    // `build_runtime_spec`, which takes the same lock.
++    drop(reg);
++
+     // ── Phase 3: Apply non-PATH EnvOps ───────────────────────────────────────
+     //
+     // EnvOps from provider.star::environment() are applied here.
+@@ -309,35 +332,7 @@ async fn build_dev_environment(
+     // Build RuntimeSpecs for all resolved tools (direct + transitive deps)
+     let mut tool_specs = Vec::new();
+     for (tool_name, version) in &resolved_order {
+-        // Find the runtime for this tool to get bin directories
+-        let (bin_dirs, resolved_bin_dir) =
+-            if let Some(provider) = registry.providers().iter().find(|p| p.supports(tool_name)) {
+-                if let Some(runtime) = provider.get_runtime(tool_name) {
+-                    if let Ok(Some(exe_path)) = runtime
+-                        .get_executable_path_for_version(version, &context)
+-                        .await
+-                    {
+-                        let dirs = runtime
+-                            .possible_bin_dirs()
+-                            .into_iter()
+-                            .map(|s| s.to_string())
+-                            .collect();
+-                        (dirs, exe_path.parent().map(|p| p.to_path_buf()))
+-                    } else {
+-                        (vec!["bin".to_string()], None)
+-                    }
+-                } else {
+-                    (vec!["bin".to_string()], None)
+-                }
+-            } else {
+-                (vec!["bin".to_string()], None)
+-            };
+-
+-        let mut spec = RuntimeSpec::with_bin_dirs(tool_name.clone(), version.clone(), bin_dirs);
+-        if let Some(bin_dir) = resolved_bin_dir {
+-            spec = spec.set_resolved_bin_dir(bin_dir);
+-        }
+-        tool_specs.push(spec);
++        tool_specs.push(build_runtime_spec(&registry, &context, tool_name, version).await);
+     }
+ 
+     // Inject system-PATH deps (discovered in Phase 1) into env_vars PATH
+@@ -458,46 +453,24 @@ pub fn build_script_environment(config: &ConfigView) -> Result<HashMap<String, S
+                 .expect("Failed to build local Tokio runtime for build_script_environment")
+         });
+ 
+-    // Create RuntimeSpecs with proper bin directories from runtime providers
+-    let mut tool_specs = Vec::new();
+-    for (tool_name, version) in &config.tools {
+-        let (bin_dirs, resolved_bin_dir) = if let Some(provider) =
+-            registry.providers().iter().find(|p| p.supports(tool_name))
+-        {
+-            if let Some(runtime) = provider.get_runtime(tool_name) {
+-                let exe_path = if let Some(ref rt) = local_rt {
+-                    // No active Tokio runtime — use our temporary one.
+-                    rt.block_on(runtime.get_executable_path_for_version(version, &context))
+-                } else {
+-                    // Inside an active Tokio runtime — block the thread.
+-                    tokio::task::block_in_place(|| {
+-                        tokio::runtime::Handle::current()
+-                            .block_on(runtime.get_executable_path_for_version(version, &context))
+-                    })
+-                };
+-                if let Ok(Some(exe_path)) = exe_path {
+-                    let dirs = runtime
+-                        .possible_bin_dirs()
+-                        .into_iter()
+-                        .map(|s| s.to_string())
+-                        .collect();
+-                    (dirs, exe_path.parent().map(|p| p.to_path_buf()))
+-                } else {
+-                    (vec!["bin".to_string()], None)
+-                }
+-            } else {
+-                (vec!["bin".to_string()], None)
+-            }
+-        } else {
+-            (vec!["bin".to_string()], None)
+-        };
++    // Register the Starlark provider handles and build one RuntimeSpec per tool.
++    let build_specs = async {
++        ensure_starlark_handles().await;
+ 
+-        let mut spec = RuntimeSpec::with_bin_dirs(tool_name.clone(), version.clone(), bin_dirs);
+-        if let Some(bin_dir) = resolved_bin_dir {
+-            spec = spec.set_resolved_bin_dir(bin_dir);
++        let mut tool_specs = Vec::with_capacity(config.tools.len());
++        for (tool_name, version) in &config.tools {
++            tool_specs.push(build_runtime_spec(&registry, &context, tool_name, version).await);
+         }
+-        tool_specs.push(spec);
+-    }
++        tool_specs
++    };
++
++    let tool_specs = if let Some(ref rt) = local_rt {
++        // No active Tokio runtime — use our temporary one.
++        rt.block_on(build_specs)
++    } else {
++        // Inside an active Tokio runtime — block the thread.
++        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(build_specs))
++    };
+ 
+     let mut builder = ToolEnvironment::new()
+         .tools_from_specs(tool_specs)
+diff --git a/crates/vx-cli/src/commands/dev/info.rs b/crates/vx-cli/src/commands/dev/info.rs
+index 874867ce4..92dbc3b1a 100644
+--- a/crates/vx-cli/src/commands/dev/info.rs
++++ b/crates/vx-cli/src/commands/dev/info.rs
+@@ -1,7 +1,9 @@
+ //! Environment info display for `vx dev --info`
+ 
+ use super::tools::{ToolStatus, find_system_tool, get_tool_status, get_vx_tool_path};
++use crate::commands::common::get_system_tool_version;
+ use crate::commands::setup::ConfigView;
++use crate::commands::tool_paths::find_system_executable;
+ use anyhow::Result;
+ use colored::Colorize;
+ use std::env;
+@@ -23,6 +25,25 @@ pub async fn handle_info(config: &ConfigView) -> Result<()> {
+     for (tool, version) in &config.tools {
+         let (status, actual_path, actual_version) = get_tool_status(&path_manager, tool, version)?;
+ 
++        // `check_tool_status()` only looks at the vx store and the system PATH.
++        // Tools that live in a well-known directory declared through
++        // `provider.star::runtimes[].system_paths` (MSVC's `cl`, LLVM's
++        // `clang-cl`) are therefore reported as missing even though the dev
++        // shell does put them on PATH. Fall back to that same detection here so
++        // the report matches the environment `vx dev` actually builds.
++        let (status, actual_path, actual_version) = if status == ToolStatus::NotInstalled {
++            match find_system_executable(tool).await {
++                Some(path) => (
++                    ToolStatus::SystemFallback,
++                    Some(path),
++                    actual_version.or_else(|| get_system_tool_version(tool)),
++                ),
++                None => (status, actual_path, actual_version),
++            }
++        } else {
++            (status, actual_path, actual_version)
++        };
++
+         let status_icon = match status {
+             ToolStatus::Installed => "✓".green(),
+             ToolStatus::NotInstalled => "✗".red(),
+diff --git a/crates/vx-cli/src/commands/lock.rs b/crates/vx-cli/src/commands/lock.rs
+index 44885fb5e..7c9aa0832 100644
+--- a/crates/vx-cli/src/commands/lock.rs
++++ b/crates/vx-cli/src/commands/lock.rs
+@@ -507,11 +507,14 @@ async fn resolve_tool_version(
+             .map(|v| v.version.clone())
+             .unwrap_or_else(|| resolved.version.to_string())
+     } else {
+-        resolved.version.to_string()
++        resolved.version_string()
+     };
+ 
+     // Create locked tool entry
+-    let mut locked = LockedTool::new(resolved.version.to_string(), resolved.source.clone())
++    //
++    // `version_string()` keeps the upstream tag for version schemes that do not
++    // round-trip through a normalized `Version` (e.g. vcpkg's "2025-12-16").
++    let mut locked = LockedTool::new(resolved.version_string(), resolved.source.clone())
+         .with_resolved_from(version_str)
+         .with_ecosystem(ecosystem);
+ 
+diff --git a/crates/vx-cli/src/commands/mod.rs b/crates/vx-cli/src/commands/mod.rs
+index 3c83e787f..930c96b8b 100644
+--- a/crates/vx-cli/src/commands/mod.rs
++++ b/crates/vx-cli/src/commands/mod.rs
+@@ -80,6 +80,7 @@ pub mod services;
+ pub mod setup;
+ pub mod shell;
+ pub mod sync;
++pub mod tool_paths;
+ pub mod version;
+ pub mod where_cmd;
+ 
+diff --git a/crates/vx-cli/src/commands/tool_paths.rs b/crates/vx-cli/src/commands/tool_paths.rs
+new file mode 100644
+index 000000000..678985074
+--- /dev/null
++++ b/crates/vx-cli/src/commands/tool_paths.rs
+@@ -0,0 +1,191 @@
++//! Tool path resolution shared by the dev / run / export commands
++//!
++//! Builds [`vx_env::RuntimeSpec`] values for the tools declared in `vx.toml`.
++//! A tool's bin directory can come from two different places:
++//!
++//! 1. **vx-managed install** — `Runtime::get_executable_path_for_version()`
++//!    resolves the executable inside the vx store.
++//! 2. **System-detected install** — providers that vx never installs into its
++//!    own store (MSVC's `cl.exe`, LLVM's `clang-cl.exe`, …) declare well-known
++//!    locations through `runtimes[].system_paths` glob patterns in
++//!    `provider.star`.
++//!
++//! Case 2 is what makes `cl` / `clang-cl` reachable: those directories are
++//! deliberately absent from the system PATH (MSVC needs `vcvarsall.bat`, LLVM
++//! installs side-by-side), so a plain `which` lookup fails and the tool never
++//! makes it into the dev shell's PATH even though `vx cl` runs it fine.
++//!
++//! See <https://github.com/loonghao/vx/issues/1083>.
++
++use crate::commands::common::find_system_tool;
++use std::path::PathBuf;
++use vx_env::RuntimeSpec;
++use vx_runtime::{ProviderRegistry, Runtime, RuntimeContext};
++use vx_starlark::{RuntimeMeta, global_registry};
++
++/// Build the [`RuntimeSpec`] used to place one declared tool on the PATH.
++///
++/// Falls back to `provider.star`'s `system_paths` globs when the tool has no
++/// vx-managed install and cannot be found on the system PATH either.
++pub async fn build_runtime_spec(
++    registry: &ProviderRegistry,
++    ctx: &RuntimeContext,
++    tool: &str,
++    version: &str,
++) -> RuntimeSpec {
++    let mut bin_dirs: Vec<String> = vec!["bin".to_string()];
++
++    let providers = registry.providers();
++    if let Some(provider) = providers.iter().find(|p| p.supports(tool))
++        && let Some(runtime) = provider.get_runtime(tool)
++    {
++        bin_dirs = runtime
++            .possible_bin_dirs()
++            .into_iter()
++            .map(|s| s.to_string())
++            .collect();
++
++        if let Some(bin_dir) = resolve_bin_dir(runtime.as_ref(), ctx, tool, version).await {
++            return RuntimeSpec::with_bin_dirs(tool, version, bin_dirs)
++                .set_resolved_bin_dir(bin_dir);
++        }
++    }
++
++    RuntimeSpec::with_bin_dirs(tool, version, bin_dirs)
++}
++
++/// Resolve the directory that should be prepended to PATH for one tool.
++async fn resolve_bin_dir(
++    runtime: &dyn Runtime,
++    ctx: &RuntimeContext,
++    tool: &str,
++    version: &str,
++) -> Option<PathBuf> {
++    // 1. vx-managed install inside the store.
++    if let Ok(Some(exe_path)) = runtime.get_executable_path_for_version(version, ctx).await
++        && let Some(bin_dir) = exe_path.parent()
++    {
++        return Some(bin_dir.to_path_buf());
++    }
++
++    // 2. System-detected install. Only reached when the tool would otherwise be
++    //    missing: `find_system_tool()` performs the same lookup `ToolEnvironment`
++    //    does, so a tool that is already reachable via the store or the system
++    //    PATH keeps its existing resolution. This prevents a system copy from
++    //    shadowing the version pinned in vx.toml.
++    if find_system_tool(tool).is_some() {
++        return None;
++    }
++
++    let executable = find_system_executable(tool).await?;
++    executable.parent().map(|dir| dir.to_path_buf())
++}
++
++/// Locate a system-installed executable via `provider.star::runtimes[].system_paths`.
++///
++/// Returns the executable itself — callers usually want its parent directory.
++pub async fn find_system_executable(tool: &str) -> Option<PathBuf> {
++    // Release the registry lock before doing any further async work.
++    let metas = {
++        let reg = global_registry().await;
++        let handle = reg.get(tool)?;
++        handle.runtime_metas().to_vec()
++    };
++
++    // A multi-runtime provider exposes the metadata of *every* runtime it owns,
++    // so prefer the one matching the requested tool (e.g. `clang-cl` inside the
++    // `llvm` provider) before trying any runtime that happens to match a glob.
++    let preferred = metas.iter().find(|meta| runtime_matches(meta, tool));
++
++    for meta in preferred.into_iter().chain(metas.iter()) {
++        if let Some(path) = first_glob_match(&meta.system_paths) {
++            return Some(path);
++        }
++    }
++
++    None
++}
++
++/// Whether a runtime definition declares `tool` as its name or alias.
++fn runtime_matches(meta: &RuntimeMeta, tool: &str) -> bool {
++    meta.name.eq_ignore_ascii_case(tool)
++        || meta.aliases.iter().any(|a| a.eq_ignore_ascii_case(tool))
++}
++
++/// First existing path matching any of the glob patterns (newest first).
++///
++/// Patterns are evaluated in declaration order so providers control priority;
++/// within a pattern, paths are sorted descending so that newer toolsets win
++/// (e.g. Visual Studio 2022 over 2019).
++fn first_glob_match(patterns: &[String]) -> Option<PathBuf> {
++    for pattern in patterns {
++        let Ok(paths) = glob::glob(pattern) else {
++            continue;
++        };
++        let mut found: Vec<PathBuf> = paths
++            .filter_map(|p| p.ok())
++            .filter(|p| p.exists())
++            .collect();
++        #[allow(clippy::unnecessary_sort_by)]
++        found.sort_by(|a, b| b.cmp(a));
++        if let Some(path) = found.into_iter().next() {
++            return Some(path);
++        }
++    }
++    None
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_first_glob_match_returns_newest_match() {
++        // Two entries share a pattern; the lexicographically larger one wins so
++        // that newer toolset versions take precedence.
++        let dir = tempfile::tempdir().unwrap();
++        let newer = dir.path().join("14.44.35207");
++        let older = dir.path().join("14.36.32532");
++        std::fs::create_dir_all(&newer).unwrap();
++        std::fs::create_dir_all(&older).unwrap();
++        std::fs::write(newer.join("cl.exe"), b"").unwrap();
++        std::fs::write(older.join("cl.exe"), b"").unwrap();
++
++        let pattern = dir.path().join("*/cl.exe");
++        let found = first_glob_match(&[pattern.to_string_lossy().to_string()]).unwrap();
++
++        assert_eq!(found, newer.join("cl.exe"));
++    }
++
++    #[test]
++    fn test_first_glob_match_ignores_missing_patterns() {
++        assert_eq!(
++            first_glob_match(&[
++                "/nonexistent-vx-tool/1.0/bin/tool.exe".to_string(),
++                "not a glob [".to_string(),
++            ]),
++            None
++        );
++    }
++
++    #[test]
++    fn test_runtime_matches_name_and_aliases() {
++        let meta = RuntimeMeta {
++            name: "msvc".to_string(),
++            description: String::new(),
++            executable: "cl".to_string(),
++            aliases: vec!["cl".to_string(), "vs-build-tools".to_string()],
++            priority: 100,
++            command_prefix: vec![],
++            system_paths: vec![],
++            test_commands: vec![],
++            install_deps: vec![],
++            bundled_with: None,
++        };
++
++        assert!(runtime_matches(&meta, "msvc"));
++        assert!(runtime_matches(&meta, "cl"));
++        assert!(runtime_matches(&meta, "CL"));
++        assert!(!runtime_matches(&meta, "nmake"));
++    }
++}
+diff --git a/crates/vx-cli/src/commands/where_cmd.rs b/crates/vx-cli/src/commands/where_cmd.rs
+index 4cde277fb..455fef851 100644
+--- a/crates/vx-cli/src/commands/where_cmd.rs
++++ b/crates/vx-cli/src/commands/where_cmd.rs
+@@ -463,31 +463,17 @@ fn find_in_global_packages(exe_name: &str) -> Result<Option<std::path::PathBuf>>
+ 
+ /// Find an executable via `provider.star::runtimes[].system_paths` glob patterns
+ async fn find_via_system_paths(runtime_name: &str) -> Result<Option<std::path::PathBuf>> {
+-    let reg = global_registry().await;
+-    if let Some(handle) = reg.get(runtime_name) {
+-        for runtime_meta in handle.runtime_metas() {
+-            for pattern in &runtime_meta.system_paths {
+-                if let Ok(paths) = glob::glob(pattern) {
+-                    let mut found: Vec<std::path::PathBuf> = paths
+-                        .filter_map(|p| p.ok())
+-                        .filter(|p| p.exists())
+-                        .collect();
+-                    // Sort descending so newest version wins (e.g. VS 2022 > 2019)
+-                    #[allow(clippy::unnecessary_sort_by)]
+-                    found.sort_by(|a, b| b.cmp(a));
+-                    if let Some(path) = found.into_iter().next() {
+-                        UI::debug(&format!(
+-                            "Found '{}' via system_paths: {}",
+-                            runtime_name,
+-                            path.display()
+-                        ));
+-                        return Ok(Some(path));
+-                    }
+-                }
+-            }
+-        }
++    let path = crate::commands::tool_paths::find_system_executable(runtime_name).await;
++
++    if let Some(ref path) = path {
++        UI::debug(&format!(
++            "Found '{}' via system_paths: {}",
++            runtime_name,
++            path.display()
++        ));
+     }
+-    Ok(None)
++
++    Ok(path)
+ }
+ 
+ /// Extract version string from an executable path
+diff --git a/crates/vx-resolver/src/version/strategy.rs b/crates/vx-resolver/src/version/strategy.rs
+index 54c265e22..770c1ab4a 100644
+--- a/crates/vx-resolver/src/version/strategy.rs
++++ b/crates/vx-resolver/src/version/strategy.rs
+@@ -131,6 +131,12 @@ impl VersionStrategy for SemverStrategy {
+         // Return the best match
+         matching.first().map(|(version, info)| {
+             let mut resolved = ResolvedVersion::new(version.clone(), constraint.to_string());
++            // Date-based releases (e.g. vcpkg's "2025-12-16") do not round-trip
++            // through the normalized "2025.12.16" form, so keep the original tag
++            // around for download URLs and lock entries.
++            if Version::is_calver(&info.version) {
++                resolved.original_version = Some(info.version.clone());
++            }
+             if let Some(url) = &info.download_url {
+                 resolved = resolved.with_metadata("download_url", url.clone());
+             }
+diff --git a/crates/vx-resolver/tests/version_tests.rs b/crates/vx-resolver/tests/version_tests.rs
+index 52e3ff16d..9f7effa29 100644
+--- a/crates/vx-resolver/tests/version_tests.rs
++++ b/crates/vx-resolver/tests/version_tests.rs
+@@ -681,6 +681,41 @@ mod strategy_tests {
+         assert_eq!(result.unwrap().version_string(), "3.11.11");
+     }
+ 
++    #[test]
++    fn test_semver_select_best_match_calver_latest() {
++        let strategy = SemverStrategy::generic();
++        let available = vec![
++            make_version_info("2024-05-24"),
++            make_version_info("2025-01-13"),
++            make_version_info("2025-12-16"),
++        ];
++        let result = strategy
++            .select_best_match(&VersionConstraint::Latest, &available)
++            .expect("date-based releases must resolve to a stable 'latest'");
++
++        // The upstream tag is preserved: the normalized "2025.12.16" form does not
++        // match the release tag used by download URLs and lock entries.
++        assert_eq!(result.version_string(), "2025-12-16");
++        assert_eq!(result.normalized_version_string(), "2025.12.16");
++    }
++
++    #[test]
++    fn test_semver_select_best_match_calver_exact() {
++        let strategy = SemverStrategy::generic();
++        let available = vec![
++            make_version_info("2024-05-24"),
++            make_version_info("2025-12-16"),
++        ];
++        let result = strategy
++            .select_best_match(
++                &VersionConstraint::Exact(Version::new(2024, 5, 24)),
++                &available,
++            )
++            .expect("an exact date must resolve to that date");
++
++        assert_eq!(result.version_string(), "2024-05-24");
++    }
++
+     // ── GitVersionStrategy ──────────────────────────────────────────────────
+ 
+     #[test]
+diff --git a/crates/vx-runtime/src/registry.rs b/crates/vx-runtime/src/registry.rs
+index 4aa869acc..bcd260894 100644
+--- a/crates/vx-runtime/src/registry.rs
++++ b/crates/vx-runtime/src/registry.rs
+@@ -297,6 +297,12 @@ impl ProviderRegistry {
+     }
+ 
+     /// Get a provider by name
++    ///
++    /// In addition to the provider name itself, this resolves the name of any
++    /// runtime the provider owns, and any alias declared for those runtimes.
++    /// Tools are declared in `vx.toml` by the name users invoke them with
++    /// (`cl`, `clang-cl`, …), which is frequently an alias of a multi-runtime
++    /// provider (`msvc`, `llvm`), so a strict provider-name match is not enough.
+     pub fn get_provider(&self, name: &str) -> Option<Arc<dyn Provider>> {
+         // Try materialized providers first
+         {
+@@ -306,15 +312,57 @@ impl ProviderRegistry {
+             }
+         }
+ 
+-        // Try to materialize from pending
+-        if self.materialize_provider(name) {
++        // Runtime name or alias of an already-materialized provider
++        if let Some(index) = self.runtime_index(name) {
+             let providers = self.providers.read().expect("providers lock poisoned");
+-            return providers.iter().find(|p| p.name() == name).cloned();
++            if let Some(p) = providers.get(index) {
++                return Some(p.clone());
++            }
++        }
++
++        // Materialize the provider owning this runtime name/alias on demand
++        let pending_provider = {
++            let index = self
++                .pending_index
++                .read()
++                .expect("pending_index lock poisoned");
++            index.get(name).cloned()
++        };
++        if let Some(provider_name) = pending_provider {
++            self.materialize_provider(&provider_name);
++            return self.get_provider_materialized(name);
++        }
++
++        // `name` may itself be a pending provider name
++        if self.materialize_provider(name) {
++            return self.get_provider_materialized(name);
+         }
+ 
+         None
+     }
+ 
++    /// Index of the materialized provider owning `name` (a runtime name or alias)
++    fn runtime_index(&self, name: &str) -> Option<usize> {
++        let cache = self
++            .runtime_cache
++            .read()
++            .expect("runtime_cache lock poisoned");
++        cache.get(name).copied()
++    }
++
++    /// Look up `name` among materialized providers only (by provider name,
++    /// runtime name, or alias) without triggering lazy materialization.
++    fn get_provider_materialized(&self, name: &str) -> Option<Arc<dyn Provider>> {
++        let providers = self.providers.read().expect("providers lock poisoned");
++
++        if let Some(p) = providers.iter().find(|p| p.name() == name) {
++            return Some(p.clone());
++        }
++
++        let index = self.runtime_index(name)?;
++        providers.get(index).cloned()
++    }
++
+     /// Get all registered providers (materializes all pending factories)
+     pub fn providers(&self) -> Vec<Arc<dyn Provider>> {
+         self.materialize_all();
+diff --git a/crates/vx-runtime/tests/registry_tests.rs b/crates/vx-runtime/tests/registry_tests.rs
+index 52b017754..fac06af7f 100644
+--- a/crates/vx-runtime/tests/registry_tests.rs
++++ b/crates/vx-runtime/tests/registry_tests.rs
+@@ -177,6 +177,71 @@ fn test_registry_clear() {
+     assert!(registry.providers().is_empty());
+ }
+ 
++#[test]
++fn test_registry_get_provider_by_runtime_name_and_alias() {
++    let registry = ProviderRegistry::new();
++
++    registry.register(Arc::new(TestProvider::new(
++        "msvc",
++        vec![
++            Arc::new(TestRuntime {
++                name: "msvc",
++                aliases: &["cl", "vs-build-tools"],
++            }),
++            Arc::new(TestRuntime {
++                name: "clang-cl",
++                aliases: &[],
++            }),
++        ],
++    )));
++
++    // By provider name
++    let provider = registry.get_provider("msvc").expect("provider name lookup");
++    assert_eq!(provider.name(), "msvc");
++
++    // By alias — this is how tools are named in vx.toml
++    let provider = registry
++        .get_provider("cl")
++        .expect("alias 'cl' must resolve to the owning provider");
++    assert_eq!(provider.name(), "msvc");
++
++    // By runtime name that differs from the provider name
++    let provider = registry
++        .get_provider("clang-cl")
++        .expect("runtime name 'clang-cl' must resolve to the owning provider");
++    assert_eq!(provider.name(), "msvc");
++
++    assert!(registry.get_provider("nonexistent").is_none());
++}
++
++#[test]
++fn test_registry_get_provider_materializes_pending_provider_by_alias() {
++    let registry = ProviderRegistry::new();
++
++    let factory: Box<dyn Fn() -> Arc<dyn Provider> + Send + Sync> = Box::new(|| {
++        Arc::new(TestProvider::new(
++            "llvm",
++            vec![Arc::new(TestRuntime {
++                name: "clang-cl",
++                aliases: &[],
++            })],
++        ))
++    });
++
++    registry.register_lazy(
++        "llvm".to_string(),
++        vec!["llvm".to_string(), "clang-cl".to_string()],
++        factory,
++    );
++    assert!(registry.has_pending());
++
++    let provider = registry
++        .get_provider("clang-cl")
++        .expect("a lazy provider must be materialized through its runtime name");
++    assert_eq!(provider.name(), "llvm");
++    assert!(!registry.has_pending());
++}
++
+ #[test]
+ fn test_registry_multiple_providers() {
+     let registry = ProviderRegistry::new();
+diff --git a/crates/vx-versions/src/resolver/core.rs b/crates/vx-versions/src/resolver/core.rs
+index 96e73ec8e..363cf3f28 100644
+--- a/crates/vx-versions/src/resolver/core.rs
++++ b/crates/vx-versions/src/resolver/core.rs
+@@ -58,6 +58,13 @@ impl Version {
+         let s = s.strip_prefix('v').unwrap_or(s);
+         let s = s.split('+').next().unwrap_or(s);
+ 
++        // Calendar versions (`2025-12-16`, used by vcpkg) must be recognized
++        // before the prerelease split below: the `-` separators belong to the
++        // version itself there, not to a prerelease tag.
++        if let Some(version) = Self::parse_calver(s) {
++            return Some(version);
++        }
++
+         let (version_part, prerelease) = if let Some(idx) = s.find('-') {
+             (&s[..idx], Some(s[idx + 1..].to_string()))
+         } else {
+@@ -91,6 +98,47 @@ impl Version {
+     pub fn is_prerelease(&self) -> bool {
+         self.prerelease.is_some()
+     }
++
++    /// Parse a `YYYY-MM-DD` calendar version such as `2025-12-16`.
++    ///
++    /// The generic parser treats the first `-` as the start of a prerelease tag,
++    /// which turns a date release into `2025.0.0-12-16`. Every release then looks
++    /// like a prerelease, `latest` resolution finds no candidate, and the
++    /// normalized `2025.12.16` form no longer matches the real release tag.
++    /// Mapping the date onto major.minor.patch keeps releases in date order and
++    /// makes them comparable with the regular semver rules.
++    pub fn parse_calver(s: &str) -> Option<Self> {
++        let parts: Vec<&str> = s.split('-').collect();
++        if parts.len() != 3 {
++            return None;
++        }
++
++        // Year is exactly 4 digits, month/day at most 2, everything numeric.
++        if parts[0].len() != 4
++            || parts[1].len() > 2
++            || parts[2].len() > 2
++            || parts
++                .iter()
++                .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
++        {
++            return None;
++        }
++
++        let year: u32 = parts[0].parse().ok()?;
++        let month: u32 = parts[1].parse().ok()?;
++        let day: u32 = parts[2].parse().ok()?;
++
++        if year < 1000 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
++            return None;
++        }
++
++        Some(Self::new(year, month, day))
++    }
++
++    /// Whether a version string is a `YYYY-MM-DD` calendar version
++    pub fn is_calver(s: &str) -> bool {
++        Self::parse_calver(s).is_some()
++    }
+ }
+ 
+ impl PartialOrd for Version {
+diff --git a/crates/vx-versions/tests/calver_tests.rs b/crates/vx-versions/tests/calver_tests.rs
+new file mode 100644
+index 000000000..8c3454572
+--- /dev/null
++++ b/crates/vx-versions/tests/calver_tests.rs
+@@ -0,0 +1,61 @@
++//! Calendar version (`YYYY-MM-DD`) parsing
++//!
++//! Tools that release by date instead of by semver (vcpkg is the main one) must
++//! not be read as a semver version carrying a prerelease tag: `2025-12-16` has
++//! to resolve to `2025.12.16`, otherwise every release looks like a prerelease
++//! and `latest` resolution finds no candidate at all.
++
++use vx_versions::Version;
++
++#[test]
++fn calver_parses_year_month_day() {
++    let version = Version::parse("2025-12-16").expect("2025-12-16 should parse");
++
++    assert_eq!(version, Version::new(2025, 12, 16));
++    assert_eq!(version.to_string(), "2025.12.16");
++}
++
++#[test]
++fn calver_is_not_treated_as_a_prerelease() {
++    let version = Version::parse("2025-12-16").expect("2025-12-16 should parse");
++
++    assert!(!version.is_prerelease());
++}
++
++#[test]
++fn calver_versions_sort_in_date_order() {
++    let january = Version::parse("2025-01-31").unwrap();
++    let december = Version::parse("2025-12-16").unwrap();
++    let next_year = Version::parse("2026-02-01").unwrap();
++
++    assert!(january < december);
++    assert!(december < next_year);
++}
++
++#[test]
++fn is_calver_only_accepts_valid_dates() {
++    assert!(Version::is_calver("2025-12-16"));
++    assert!(Version::is_calver("2025-1-2"));
++
++    // Regular semver, prereleases and dotted dates are not calendar versions.
++    assert!(!Version::is_calver("1.2.3"));
++    assert!(!Version::is_calver("1.2.3-beta.1"));
++    assert!(!Version::is_calver("2025.12.16"));
++
++    // Out-of-range month/day
++    assert!(!Version::is_calver("2025-13-01"));
++    assert!(!Version::is_calver("2025-12-45"));
++    // Not a 4-digit year
++    assert!(!Version::is_calver("25-12-16"));
++}
++
++#[test]
++fn regular_semver_parsing_is_unaffected() {
++    assert_eq!(Version::parse("1.2.3").unwrap(), Version::new(1, 2, 3));
++    assert_eq!(Version::parse("v20.11.1").unwrap(), Version::new(20, 11, 1));
++    assert_eq!(Version::parse("go1.22.0").unwrap(), Version::new(1, 22, 0));
++
++    let prerelease = Version::parse("1.2.3-beta.1").unwrap();
++    assert!(prerelease.is_prerelease());
++    assert_eq!(prerelease.prerelease.as_deref(), Some("beta.1"));
++}

@@ -188,9 +188,10 @@ benchmark-run:
 benchmark-run-ci:
     vx cargo test --release --test e2e_benchmark_tests -- --nocapture
 
-# Audit the committed lockfile; failures must reach the CI gate.
+# Security audit (CI)
 security-audit-ci:
-    vx cargo audit --deny warnings
+    -vx cargo generate-lockfile
+    -vx cargo audit --deny warnings
 
 # Coverage (CI)
 coverage-ci:

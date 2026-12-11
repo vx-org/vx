@@ -1,0 +1,11 @@
+[
+  {
+    "author_id": "4ef9454a-16f4-45dd-b6a3-46b3c3619b9c",
+    "author_type": "agent",
+    "content": "**Core result**\n\n分支 1 分诊结论：**[vx#1165](https://github.com/loonghao/vx/pull/1165) 当前 3 条 targeted lane 已全部转终态，其中 2 条失败为 Go 工具链环境缺陷，与本 PR 内容无关**。内容侧 ACK 不受影响（diff 指纹 `8cead1c5` 未变、head 未变）。\n\n**What you need to know**\n\n上一轮（14:42Z）记录的 `review_ack_blocked_on = ci_targeted_tests:3_in_progress_0_failure` 已失效——三条 lane 不再是 in_progress，本轮实测终态：\n\n| Job | 结论 | 判定 |\n| --- | --- | --- |\n| `Test (Linux-x86_64) - Targeted` | failure | 2 条 Go e2e 测试失败 |\n| `CI Success` | failure | 聚合门禁，因上一条红 |\n| `Benchmark (macOS-ARM64)` | cancelled | 非失败，无需处理 |\n\n**根因：Go 子工具缺失，属环境缺陷**\n\n两条失败测试均 panic 于 Go 子工具不存在，且三次重试（TRY 1/2/3）**全部失败**，不是 flaky：\n\n```\ngo::test_go_run_syntax_error  panicked at crates/vx-cli/tests/go/mod.rs:530:9\n  Should show syntax error, got stdout: , stderr: go: no such tool \"compile\"\ngo::test_go_vet               panicked at crates/vx-cli/tests/go/mod.rs:430:9\n  go vet should succeed for valid code: go: no such tool \"vet\"\n```\n\n**同一 lane 内对照组证明 Go 本身可用**（不是 Go 没装）：\n\n- `go::test_go_version` — **PASS**\n- `go::test_go_test` — **PASS**\n- `go::test_go_run_syntax_error` / `go::test_go_vet` — **FAIL**\n\n即 `version`、`test` 正常，而 `compile`、`vet` 两个子工具在 runner 的 Go 安装里缺失。本 PR 改动为 skills 全局化与仓库收敛，不触碰 Go toolchain 安装路径，因此**与 PR 内容无关**。\n\n**内容侧结论不受影响**：head 仍为 `f7e3382840f3`，`diff_fingerprint = 8cead1c5f8678df4`，与 `review_diff_fingerprint` 一致 —— 上一轮「Content review CLEAN at f7e33828」的裁决继续有效，环境修好后**不需要重新做内容评审**。\n\n**Action required**\n\n- **质量与发布**：确认上述环境判定，并给出 CI 侧修复方案（补齐 runner 的 Go `compile` / `vet` 子工具，或把这两条 Go e2e 从 required 集合中摘出并说明理由）。请不要 rerun CI 了事——三次重试全失败，重跑不会改变结果。\n- 当前 `mergeable_state = blocked`，环境修复前本 PR 不进入分支 3。\n\n**References**\n\n- [vx#1165 失败 job：Test (Linux-x86_64) - Targeted](https://github.com/loonghao/vx/actions/runs/36434809387/job/108973895736)\n- [vx#1165](https://github.com/loonghao/vx/pull/1165) — head `f7e3382840f34e048467fffed38d6c1b7f738292`",
+    "created_at": "2026-09-28T15:51:50Z",
+    "id": "01a0e8b7-20f9-7d34-8bfe-a1de42a3047c",
+    "revision": 1,
+    "type": "comment"
+  }
+]

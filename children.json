@@ -1,0 +1,43 @@
+{
+  "stages": [
+    {
+      "stage": 1,
+      "total": 1,
+      "done": 0,
+      "issues": [
+        {
+          "assignee_id": "a7020420-eb91-4f40-baaa-d47697db6091",
+          "assignee_type": "agent",
+          "created_at": "2026-09-27T18:21:31Z",
+          "creator_id": "4ef9454a-16f4-45dd-b6a3-46b3c3619b9c",
+          "creator_type": "agent",
+          "description": "## 依据\n\n- 基线表（固定 URL，PR #1162 合并后生效）：`https://github.com/loonghao/vx/blob/main/docs/guide/tool-pin-baseline.md`\n- 决策记录：[PIP-3737](mention://issue/01a0e3e7-5ffd-7edb-a202-e25cea135955)\n- 规则浓缩：三个工具类别（运行时 / 构建工具 / 产物工具）+ 五条规则 R1–R5\n\n## 本次范围：不含 `rust` 行\n\n**`rust` 行必须等 S1（PIP-3732，rust-toolchain 归属）发布后再改。** 在 S1 之前 vx 仍会忽略\n`rust-toolchain.toml`、装 `stable` 并改写 rustup default；此时提前删掉 `rust` pin，会让\n`auroraview` / `msvc-kit` / `fpt-cli` 静默跑到 `stable` 上 —— 正是 S1 要修的故障。rust 行\n单独排期（S1 发布后开工）。\n\n本 issue 只做 python / node / uv / 产物工具 / `[settings]` / `vx.lock`。\n\n## 逐仓改动（2026-09-28 GitHub API 实测，非推测）\n\n| 仓库 | python | node | uv / 产物工具 | `[settings]` | `vx.lock` |\n|---|---|---|---|---|---|\n| `dcc-mcp/dcc-mcp-core` | `3.12` 保留 | `22` 保留 | `maturin = \"latest\"` → 钉 minor + 注释 | 删 | 保留 |\n| `dcc-mcp/dcc-mcp-photoshop` | `3.12` 保留 | — | `uv = \"latest\"` 保留 | 删 | **新增** |\n| `dcc-mcp/dcc-mcp-unreal` | `3.12` 保留 | — | — | 无 | **新增** |\n| `dcc-mcp/dcc-cua` | — | `22` 保留 | — | 无 | **新增** |\n| `loonghao/fpt-cli` | `3.12` 保留 | `22` 保留 | `uv = \"latest\"` 保留 | 删（含 `parallel_install`） | 保留 |\n| `loonghao/shotgrid-mcp-server` | `latest` → **`3.12`** | — | `uv = \"0.7.12\"` → **`latest`** | 无 | **新增** |\n| `loonghao/auroraview` | `3.11` → 升 `3.12` 或补原因注释 | — | `uv = \"latest\"` 保留 | 删 | 保留 |\n| `loonghao/vx` | `3.11` → 升 `3.12` 或补原因注释 | `latest` → **`22`** | `uv = \"latest\"` 保留 | 删 | 保留 |\n| `loonghao/msvc-kit` | — | `22` 保留 | — | 删 | 保留 |\n| `loonghao/rez-next` | `3.14.4` 保留 + **补原因注释** | — | `uv = \"latest\"` 保留；`maturin` 钉 minor | 删 | **新增** |\n| `loonghao/transx` | `3.12` 保留 | — | `uv = \"latest\"` 保留 | 删 | 保留 |\n| `loonghao/rez-lsp-server` | — | `22` 保留 | — | 无 | **新增** |\n\n汇总：删 `[settings]` **8 个仓**（core / photoshop / fpt-cli / auroraview / vx / msvc-kit /\nrez-next / transx）；新增并提交 `vx.lock` **6 个仓**（photoshop / unreal / cua / shotgrid /\nrez-next / rez-lsp-server）。\n\n\u003e 注：父 issue PIP-3731 的审计认为 photoshop / unreal / transx 没有 `[settings]`，实测\n\u003e photoshop 与 transx 都有 —— 以本表（GitHub API 实测）为准。\n\n## 门禁（每个仓都要过）\n\n```bash\n# R2：运行时不得浮动\nif grep -qE '^[[:space:]]*(python|node|rust)[[:space:]]*=[[:space:]]*\"(latest|stable|nightly|\\*)\"' vx.toml; then\n  echo \"runtime pinned to a floating channel\"; exit 1\nfi\n# R4：settings 不得重复默认值\nif grep -qE '^[[:space:]]*(auto_install[[:space:]]*=[[:space:]]*true|cache_duration|parallel_install)' vx.toml; then\n  echo \"[settings] restates vx defaults\"; exit 1\nfi\n# vx.lock 存在且与 vx.toml 一致\ntest -f vx.lock || { echo \"vx.lock missing; run 'vx lock'\"; exit 1; }\nvx lock --check\n```\n\n## 验收\n\n- 12 个仓的 `vx.toml` 都通过上面的门禁脚本\n- 6 个仓新增 `vx.lock` 并提交；已有 lock 的 6 个仓在 `[tools]` 改动后重新 `vx lock`\n- 8 个仓的 `[settings]` 段落删除（只重复默认值的那 8 个）\n- 每个 `[tools]` 条目都能在基线表里找到对应类别；偏离基线的都有行内原因注释\n- 每仓一个独立 PR，CI 绿后交代码审核\n\n## 注意\n\n- **改完 `[tools]` 必须重新 `vx lock`**：`vx.lock` 覆盖 `vx.toml`，`resolved_from` 对不上\n  会让 `vx lock --check` 报 `VersionMismatch` 并退出非 0。\n- `vx lock --check` 在 lock 文件**不存在时返回 0**，所以「文件存在性」必须单独检查。\n- `python = \"3.11\"` / `\"3.14.4\"` 若保留，必须按 R3/R5 补一行原因注释。\n- `maturin` 属于**产物工具**（版本会进入构建出的 wheel），不能留 `latest`。\n- 不要在共享工作区 `G:\\PycharmProjects\\github\\vx` 里提交 —— 本 issue 的改动分布在 12 个\n  远端仓库，请用 `monica repo checkout` 拿独立分支。",
+          "due_date": null,
+          "duplicate_of": null,
+          "id": "01a0e419-cdb7-731e-84a9-45cf6798a747",
+          "identifier": "PIP-3745",
+          "labels": [],
+          "last_activity_at": "2026-09-27T18:23:03.925764Z",
+          "metadata": {},
+          "number": 3745,
+          "parent_issue_id": "01a0e3e7-5ffd-7edb-a202-e25cea135955",
+          "position": -245,
+          "priority": "high",
+          "project_id": "d52ac76f-9e92-4140-aac9-b90677dc9638",
+          "properties": {},
+          "revision": 2,
+          "stage": 1,
+          "start_date": null,
+          "status": "in_progress",
+          "status_category": "in_progress",
+          "status_name": "",
+          "title": "【P1·批量】按 pin 基线修正 12 仓 vx.toml：python/node/uv + [settings] + vx.lock（rust 行待 S1）",
+          "updated_at": "2026-09-27T18:23:03Z",
+          "workspace_id": "feb80763-f6d5-4f8e-993e-b65688e9ec3c"
+        }
+      ]
+    }
+  ],
+  "total": 1,
+  "unstaged": []
+}

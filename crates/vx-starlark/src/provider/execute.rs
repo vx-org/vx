@@ -8,21 +8,6 @@ use tracing::debug;
 use super::StarlarkProvider;
 use super::types::{EnvOp, InstallLayout, PostExtractAction, PreRunAction, VersionInfoResult};
 
-/// Parse declared archive fields without silently discarding invalid types.
-fn archive_layout_field<T: serde::de::DeserializeOwned + Default>(
-    descriptor: &serde_json::Value,
-    field: &str,
-) -> Result<T> {
-    match descriptor.get(field) {
-        None => Ok(T::default()),
-        Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
-            Error::EvalError(format!(
-                "Invalid archive descriptor field '{field}': {error}"
-            ))
-        }),
-    }
-}
-
 impl StarlarkProvider {
     pub(super) async fn execute_install(
         &self,
@@ -217,31 +202,6 @@ impl StarlarkProvider {
                 if json.is_null() {
                     Ok(None)
                 } else if let Some(type_str) = json.get("__type").and_then(|t| t.as_str())
-                    && type_str == "rez_bundle_asset"
-                    && json.get("supported").and_then(|s| s.as_bool()) == Some(false)
-                {
-                    // An unsupported official target must fail with the reason the
-                    // recipe declares rather than silently resolving to no URL.
-                    Err(Error::EvalError(
-                        json.get("reason")
-                            .and_then(|reason| reason.as_str())
-                            .unwrap_or("no official Rez bundle is available")
-                            .to_string(),
-                    ))
-                } else if let Some(type_str) = json.get("__type").and_then(|t| t.as_str())
-                    && type_str == "rez_bundle_asset"
-                {
-                    // A supported bundle carries its asset, checksum, and index
-                    // URLs, so return the installable asset rather than letting
-                    // the object fall through as "no URL".
-                    let url = json.get("url").and_then(|url| url.as_str());
-                    match url {
-                        Some(url) if !url.is_empty() => Ok(Some(url.to_string())),
-                        _ => Err(Error::EvalError(
-                            "rez_bundle_asset is missing a download url".to_string(),
-                        )),
-                    }
-                } else if let Some(type_str) = json.get("__type").and_then(|t| t.as_str())
                     && type_str == "github_smart_detect"
                 {
                     Box::pin(self.resolve_smart_detect_descriptor(ctx, &json)).await
@@ -324,24 +284,38 @@ impl StarlarkProvider {
                     "archive_install" | "archive" => {
                         // "archive" is the legacy format (no URL, just layout hints)
                         // "archive_install" includes the URL for complete install info
-                        let url = archive_layout_field(&json, "url")?;
-                        let strip_prefix = archive_layout_field(&json, "strip_prefix")?;
-                        let executable_paths = archive_layout_field(&json, "executable_paths")?;
-                        let required_paths = archive_layout_field(&json, "required_paths")?;
-                        let sha256 = if json.get("sha256").is_some() {
-                            Some(archive_layout_field::<String>(&json, "sha256")?)
-                        } else {
-                            None
-                        };
-                        let mirror_urls = archive_layout_field(&json, "mirror_urls")?;
+                        let url = json
+                            .get("url")
+                            .and_then(|u| u.as_str())
+                            .map(|s| s.to_string());
+                        let strip_prefix = json
+                            .get("strip_prefix")
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.to_string());
+                        let executable_paths = json
+                            .get("executable_paths")
+                            .and_then(|p| p.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let required_paths = json
+                            .get("required_paths")
+                            .and_then(|p| p.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         debug!(provider = %self.meta.name, url = ?url, strip_prefix = ?strip_prefix, "Resolved archive_install/archive descriptor");
                         Ok(Some(InstallLayout::Archive {
                             url,
                             strip_prefix,
                             executable_paths,
                             required_paths,
-                            sha256,
-                            mirror_urls,
                         }))
                     }
                     "binary_install" | "binary" => {
