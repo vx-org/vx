@@ -1,6 +1,6 @@
 //! Version fetching logic for Starlark providers.
 //!
-//! Handles version descriptors for JSON APIs and published HTML asset links.
+//! Handles all version descriptor resolution and JSON transform strategies.
 //!
 //! # Caching
 //!
@@ -11,7 +11,6 @@
 //! Cache invalidation:
 //! - TTL expiry (default 24h)
 //! - Script content change (new hash → automatic miss)
-//! - HTML asset lists additionally isolate OS and architecture
 
 use crate::context::{ProviderContext, VersionInfo};
 use crate::engine::StarlarkEngine;
@@ -25,8 +24,8 @@ use super::version_cache::global_version_cache;
 impl StarlarkProvider {
     /// Execute fetch_versions function using the Starlark engine.
     ///
-    /// Evaluates pure Starlark first to identify descriptor-specific cache scope,
-    /// then checks L1 (memory) → L2 (disk) before any HTTP request.
+    /// **Cache-aware**: checks L1 (memory) → L2 (disk) before executing Starlark.
+    /// On a cache miss, executes the Starlark function and stores the result.
     ///
     /// Handles two return shapes from Starlark:
     ///
@@ -46,34 +45,14 @@ impl StarlarkProvider {
         let hash_hex = self.script_hash_hex();
         let cache = global_version_cache();
 
-        let engine = StarlarkEngine::new();
-        let result = engine.call_function(
-            &self.script_path,
-            &self.script_content,
-            "fetch_versions",
-            ctx,
-            &[],
-        );
-
         // For multi-runtime providers (e.g. build-tools with just/cmake/ninja),
         // the cache key must include the runtime name so that each runtime gets
         // its own cache entry. Without this, "just" versions (1.x) would be
         // returned for "cmake" queries (which should return 3.x/4.x).
-        let mut cache_key = match ctx.runtime_name.as_deref() {
+        let cache_key = match ctx.runtime_name.as_deref() {
             Some(rt) if !rt.is_empty() => format!("{}/{}", provider_name, rt),
             _ => provider_name.clone(),
         };
-        if result
-            .as_ref()
-            .ok()
-            .and_then(|json| json.get("__type"))
-            .and_then(|kind| kind.as_str())
-            == Some("fetch_html_versions")
-        {
-            // Published binaries can lag independently on each OS/architecture.
-            // Other descriptor cache keys retain their existing format.
-            cache_key = format!("{cache_key}/html/{}/{}", ctx.platform.os, ctx.platform.arch);
-        }
 
         // ── Cache lookup (L1 → L2) ────────────────────────────────────────────
         if let Some(cached) = cache.get(&cache_key, &hash_hex).await {
@@ -89,12 +68,22 @@ impl StarlarkProvider {
         debug!(
             provider = %provider_name,
             cache_key = %cache_key,
-            "fetch_versions: cache miss, resolving descriptor"
+            "fetch_versions: cache miss, executing Starlark"
         );
 
         // Preserve an expired entry as a last-resort network fallback. Cache
         // entries from a different provider script are deliberately excluded.
         let stale_versions = cache.get_stale(&cache_key, &hash_hex).await;
+
+        // ── Execute Starlark ──────────────────────────────────────────────────
+        let engine = StarlarkEngine::new();
+        let result = engine.call_function(
+            &self.script_path,
+            &self.script_content,
+            "fetch_versions",
+            ctx,
+            &[],
+        );
 
         let versions_result = match result {
             Ok(json) => {
@@ -109,10 +98,6 @@ impl StarlarkProvider {
                     && type_str == "fetch_json_versions"
                 {
                     self.resolve_fetch_json_versions_descriptor(&json).await
-                } else if json.get("__type").and_then(|kind| kind.as_str())
-                    == Some("fetch_html_versions")
-                {
-                    self.resolve_fetch_html_versions_descriptor(&json).await
                 }
                 // Shape 3: legacy go_versions descriptor (kept for backward compat)
                 else if let Some(type_str) = json.get("__type").and_then(|t| t.as_str())
@@ -266,7 +251,7 @@ impl StarlarkProvider {
             .await
             .map_err(|e| Error::EvalError(format!("GitHub API fetch failed: {}", e)))?;
 
-        let mut versions: Vec<VersionInfo> = runtime_versions
+        let versions: Vec<VersionInfo> = runtime_versions
             .into_iter()
             .map(|v| VersionInfo {
                 version: v.version,
@@ -275,25 +260,6 @@ impl StarlarkProvider {
                 date: v.released_at.map(|dt| dt.to_rfc3339()),
             })
             .collect();
-
-        // A provider can also ship reviewed versions from a separate bundle repository.
-        if let Some(included) = descriptor.get("include_versions") {
-            let included: Vec<String> = serde_json::from_value(included.clone())
-                .map_err(|e| Error::EvalError(format!("invalid include_versions: {e}")))?;
-            for version in included {
-                if !versions.iter().any(|entry| entry.version == version) {
-                    versions.push(VersionInfo {
-                        version,
-                        lts: false,
-                        stable: true,
-                        date: None,
-                    });
-                }
-            }
-            versions.sort_by(|a, b| {
-                vx_version_fetcher::version_utils::compare_versions(&b.version, &a.version)
-            });
-        }
 
         debug!(
             provider = %self.meta.name,
@@ -332,7 +298,6 @@ impl StarlarkProvider {
     /// - `"vscode_releases"`    — VS Code update API
     /// - `"gcloud_manifest"`    — Google Cloud SDK manifest
     /// - `"dotnet_releases"`    — .NET releases index
-    /// - `"rez_bundle_versions"` — Rez bundle release index or GitHub releases for one tool
     async fn resolve_fetch_json_versions_descriptor(
         &self,
         descriptor: &serde_json::Value,
@@ -349,48 +314,6 @@ impl StarlarkProvider {
             .and_then(|t| t.as_str())
             .unwrap_or("generic");
 
-        let version_filter = match descriptor.get("version_filter") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(filter)) if filter == "numeric" => Some("numeric"),
-            Some(other) => {
-                return Err(Error::EvalError(format!(
-                    "Unsupported fetch_json_versions version_filter: {other}"
-                )));
-            }
-        };
-        let excluded_suffixes: Vec<&str> = match descriptor.get("exclude_version_suffixes") {
-            None => Vec::new(),
-            Some(serde_json::Value::Array(suffixes)) => suffixes
-                .iter()
-                .map(|suffix| {
-                    suffix.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
-                        Error::EvalError(
-                            "exclude_version_suffixes must contain nonempty strings".into(),
-                        )
-                    })
-                })
-                .collect::<Result<_>>()?,
-            Some(_) => {
-                return Err(Error::EvalError(
-                    "exclude_version_suffixes must be an array".into(),
-                ));
-            }
-        };
-        let excluded_versions: Vec<&str> = match descriptor.get("exclude_versions") {
-            None => Vec::new(),
-            Some(serde_json::Value::Array(versions)) => versions
-                .iter()
-                .map(|version| {
-                    version.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
-                        Error::EvalError("exclude_versions must contain nonempty strings".into())
-                    })
-                })
-                .collect::<Result<_>>()?,
-            Some(_) => {
-                return Err(Error::EvalError("exclude_versions must be an array".into()));
-            }
-        };
-
         debug!(
             provider = %self.meta.name,
             url = %url,
@@ -402,20 +325,7 @@ impl StarlarkProvider {
         // Use GitHubReleasesFetcher (with retry + jsDelivr fallback) to fetch
         // the raw releases JSON, then apply our custom transform.
         if transform == "python_build_standalone" {
-            return self
-                .resolve_python_build_standalone_versions(url)
-                .await
-                .map(|versions| {
-                    filter_json_versions(versions, version_filter)
-                        .into_iter()
-                        .filter(|v| !excluded_suffixes.iter().any(|s| v.version.ends_with(s)))
-                        .filter(|v| {
-                            !excluded_versions
-                                .iter()
-                                .any(|version| v.version == *version)
-                        })
-                        .collect()
-                });
+            return self.resolve_python_build_standalone_versions(url).await;
         }
 
         // Build a custom API fetcher using vx-version-fetcher
@@ -424,23 +334,9 @@ impl StarlarkProvider {
         let transform_owned = transform.to_string();
         let provider_name = self.meta.name.clone();
 
-        let rez_tool = descriptor
-            .get("tool")
-            .and_then(|tool| tool.as_str())
-            .map(str::to_string);
-        let release_tags = descriptor
-            .get("release_tags")
-            .and_then(|tags| tags.as_object())
-            .cloned();
-
         let fetcher =
             VersionFetcherBuilder::custom_api(url_owned.clone(), move |raw: &serde_json::Value| {
                 let versions = match transform_owned.as_str() {
-                    "rez_bundle_versions" => Self::transform_rez_bundle_versions(
-                        raw,
-                        rez_tool.as_deref(),
-                        release_tags.as_ref(),
-                    )?,
                     "go_versions" => Self::transform_go_versions(raw)?,
                     "nodejs_org" => Self::transform_nodejs_org(raw)?,
                     "pypi" => Self::transform_pypi(raw)?,
@@ -508,15 +404,7 @@ impl StarlarkProvider {
             versions.len()
         );
 
-        Ok(filter_json_versions(versions, version_filter)
-            .into_iter()
-            .filter(|v| !excluded_suffixes.iter().any(|s| v.version.ends_with(s)))
-            .filter(|v| {
-                !excluded_versions
-                    .iter()
-                    .any(|version| v.version == *version)
-            })
-            .collect())
+        Ok(versions)
     }
 
     /// Resolve python-build-standalone versions by fetching GitHub releases with pagination.
@@ -1075,113 +963,6 @@ impl StarlarkProvider {
         Ok(versions)
     }
 
-    /// Transform a Rez bundle release index or a GitHub releases listing.
-    ///
-    /// An index is `{"schema_version": 1, "bundles": [{"tool": ..., "version": ...}]}`.
-    /// A GitHub listing is the usual releases array, where a release only counts
-    /// as complete when it carries both `index.json` and a bundle asset for the
-    /// requested tool. Entries for other tools are dropped either way.
-    fn transform_rez_bundle_versions(
-        raw: &serde_json::Value,
-        tool: Option<&str>,
-        release_tags: Option<&serde_json::Map<String, serde_json::Value>>,
-    ) -> Result<Vec<VersionInfo>> {
-        let bundles = raw.get("bundles").and_then(|bundles| bundles.as_array());
-        let mut published: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        if let Some(releases) = raw.as_array() {
-            for release in releases {
-                if let (Some(tag), Some(date)) = (
-                    release.get("tag_name").and_then(|tag| tag.as_str()),
-                    release.get("published_at").and_then(|date| date.as_str()),
-                ) {
-                    published.insert(tag.to_string(), date.to_string());
-                }
-            }
-        }
-        let versions: Vec<(String, Option<String>)> = match bundles {
-            Some(bundles) => bundles
-                .iter()
-                .filter(|bundle| {
-                    tool.is_none_or(|tool| {
-                        bundle.get("tool").and_then(|name| name.as_str()) == Some(tool)
-                    })
-                })
-                .filter_map(|bundle| {
-                    let version = bundle
-                        .get("version")
-                        .and_then(|version| version.as_str())
-                        .filter(|version| !version.is_empty())?;
-                    let tag = match release_tags {
-                        Some(tags) => tags.get(version)?.as_str()?.to_owned(),
-                        None => format!("{}-{}", tool.unwrap_or_default(), version),
-                    };
-                    Some((version.to_string(), published.get(&tag).cloned()))
-                })
-                .collect(),
-            None => {
-                let releases = raw
-                    .as_array()
-                    .ok_or_else(|| Error::EvalError("rez_bundle: expected JSON array".into()))?;
-                releases
-                    .iter()
-                    .filter(|release| {
-                        release
-                            .get("prerelease")
-                            .and_then(|prerelease| prerelease.as_bool())
-                            != Some(true)
-                    })
-                    .filter_map(|release| {
-                        let tag = release.get("tag_name")?.as_str()?;
-                        let prefix = format!("{}-", tool.unwrap_or_default());
-                        let version = match release_tags {
-                            Some(tags) => tags
-                                .iter()
-                                .find(|(_, value)| value.as_str() == Some(tag))?
-                                .0
-                                .as_str(),
-                            None => tag.strip_prefix(&prefix)?,
-                        };
-                        let asset_prefix = format!("{prefix}{version}-");
-
-                        let assets = release.get("assets")?.as_array()?;
-                        let names: Vec<&str> = assets
-                            .iter()
-                            .filter_map(|asset| asset.get("name")?.as_str())
-                            .collect();
-                        let has_index = names.contains(&"index.json");
-                        let has_bundle = names.iter().any(|name| {
-                            name.starts_with(&asset_prefix) && name.ends_with(".rez.tar.zst")
-                        });
-                        if !has_index || !has_bundle {
-                            return None;
-                        }
-                        Some((version.to_string(), published.get(tag).cloned()))
-                    })
-                    .collect()
-            }
-        };
-
-        // Preserve first-seen order while dropping duplicates, so an index that
-        // lists the same release twice still yields one entry.
-        let mut seen: Vec<(String, Option<String>)> = Vec::new();
-        for entry in versions {
-            if !seen.iter().any(|(version, _)| *version == entry.0) {
-                seen.push(entry);
-            }
-        }
-
-        Ok(seen
-            .into_iter()
-            .map(|(version, date)| VersionInfo {
-                version,
-                lts: false,
-                stable: true,
-                date,
-            })
-            .collect())
-    }
-
     /// Transform VS Code update API: `["1.85.0", "1.84.2", ...]` (plain string array)
     fn transform_vscode_releases(raw: &serde_json::Value) -> Result<Vec<VersionInfo>> {
         let releases = raw
@@ -1409,7 +1190,7 @@ struct StarlarkHttpClient {
 impl StarlarkHttpClient {
     fn new() -> Self {
         let client = reqwest::Client::builder()
-            .user_agent("vx/0.1 (https://github.com/vx-org/vx)")
+            .user_agent("vx/0.1 (https://github.com/loonghao/vx)")
             .timeout(std::time::Duration::from_secs(30))
             // Force HTTP/1.1 — some GitHub API endpoints return 503 with HTTP/2
             .http1_only()
@@ -1497,23 +1278,4 @@ fn is_retryable_version_status(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::REQUEST_TIMEOUT
         || status == reqwest::StatusCode::TOO_MANY_REQUESTS
         || status.is_server_error()
-}
-
-/// Apply optional provider filtering after normalizing source-specific tags.
-fn filter_json_versions(
-    mut versions: Vec<VersionInfo>,
-    version_filter: Option<&str>,
-) -> Vec<VersionInfo> {
-    if version_filter == Some("numeric") {
-        versions.retain(|version| {
-            let mut components = version.version.split('.');
-            let numeric = |component: &str| {
-                !component.is_empty() && component.bytes().all(|byte| byte.is_ascii_digit())
-            };
-            let first = components.next().is_some_and(numeric);
-            let second = components.next().is_some_and(numeric);
-            first && second && components.all(numeric)
-        });
-    }
-    versions
 }

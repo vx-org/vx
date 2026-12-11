@@ -203,11 +203,9 @@ impl PackageRegistry {
         let key = format!("{}:{}", ecosystem, name);
 
         if let Some(package) = self.packages.remove(&key) {
-            // Another installed package may now own a shared executable name.
+            // Remove from executable index
             for exe in &package.executables {
-                if self.executable_index.get(exe) == Some(&key) {
-                    self.executable_index.remove(exe);
-                }
+                self.executable_index.remove(exe);
             }
             Some(package)
         } else {

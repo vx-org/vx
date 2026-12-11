@@ -3,11 +3,29 @@
 //! This test verifies that the sync and dev commands correctly pass
 //! tool@version format to the install command, not separate arguments.
 
-mod common;
-
+use std::env;
+use std::path::PathBuf;
 use std::process::Command;
 
-use common::vx_binary;
+/// Get the path to the vx binary for testing
+fn vx_binary() -> PathBuf {
+    // First try CARGO_BIN_EXE_vx (set by cargo test)
+    if let Ok(path) = env::var("CARGO_BIN_EXE_vx") {
+        return PathBuf::from(path);
+    }
+
+    // Fallback: construct path from current exe location
+    let mut path = env::current_exe().unwrap();
+    path.pop();
+    if path.ends_with("deps") {
+        path.pop();
+    }
+    path.push("vx");
+    if cfg!(windows) {
+        path.set_extension("exe");
+    }
+    path
+}
 
 /// Test that install command accepts tool@version format
 #[test]

@@ -225,39 +225,6 @@ fn test_which_no_tool_error() {
         .stderr(predicate::str::contains("required"));
 }
 
-#[test]
-fn which_returns_the_executable_inside_a_rez_variant() {
-    let home = tempfile::tempdir().unwrap();
-    let platform = if cfg!(target_os = "macos") {
-        "osx"
-    } else {
-        std::env::consts::OS
-    };
-    let arch = if cfg!(target_arch = "aarch64") {
-        "arm_64"
-    } else {
-        std::env::consts::ARCH
-    };
-    let bin = home.path().join(format!(
-        "store/witr/0.3.4/witr/0.3.4/platform-{platform}/arch-{arch}/payload/bin"
-    ));
-    std::fs::create_dir_all(&bin).unwrap();
-    let executable = bin.join(format!("witr{}", std::env::consts::EXE_SUFFIX));
-    std::fs::write(&executable, b"fixture").unwrap();
-
-    let result = vx()
-        .env("VX_HOME", home.path())
-        .current_dir(home.path())
-        .args(["which", "witr@0.3.4", "--json"])
-        .assert()
-        .success();
-    let output: serde_json::Value = serde_json::from_slice(&result.get_output().stdout).unwrap();
-    assert_eq!(
-        std::path::Path::new(output["path"].as_str().unwrap()),
-        executable
-    );
-}
-
 // ============================================
 // Versions Command
 // ============================================

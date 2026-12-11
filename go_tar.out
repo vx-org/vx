@@ -1,0 +1,34 @@
+
+=========== go1.27.1 ===========
+  go.dev: sha256=63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445 size=70553950
+  downloaded 70,553,950 bytes
+  sha256=63d339f0da5ab53635a56f2490a7984dfe12dfcff22ad749f63edaf590168445
+  size=70,553,950
+  members=17,353
+  pkg/tool/linux_amd64 -> ['asm', 'cgo', 'compile', 'cover', 'fix', 'link', 'preprofile', 'vet']
+    OK  compile
+    OK  vet
+    OK  link
+    OK  asm
+    OK  cgo
+    OK  go/bin/go
+    OK  go/VERSION
+    OK  go/pkg/include
+    OK  go/src/runtime
+
+=========== go1.26.6 ===========
+  go.dev: sha256=708effb774be8237570d0add163225abbdfaf4fca28b2611df167beba4feef89 size=66890545
+  downloaded 66,890,545 bytes
+  sha256=708effb774be8237570d0add163225abbdfaf4fca28b2611df167beba4feef89
+  size=66,890,545
+  members=16,701
+  pkg/tool/linux_amd64 -> ['asm', 'cgo', 'compile', 'cover', 'fix', 'link', 'preprofile', 'vet']
+    OK  compile
+    OK  vet
+    OK  link
+    OK  asm
+    OK  cgo
+    OK  go/bin/go
+    OK  go/VERSION
+    OK  go/pkg/include
+    OK  go/src/runtime

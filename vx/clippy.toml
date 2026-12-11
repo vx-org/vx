@@ -1,0 +1,12 @@
+doc-valid-idents = [
+  "vx",
+  "CLI",
+  "API",
+  "JSON",
+  "YAML",
+  "TOML",
+  "URL",
+  "HTTP",
+  "HTTPS",
+  "..",    # Include the defaults
+]

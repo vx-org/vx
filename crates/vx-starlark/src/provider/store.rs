@@ -98,14 +98,6 @@ impl StarlarkProvider {
         version: &str,
         runtime_name: Option<&str>,
     ) -> Result<Option<String>> {
-        self.evaluate_execute_path(version, runtime_name)
-    }
-
-    pub(crate) fn evaluate_execute_path(
-        &self,
-        version: &str,
-        runtime_name: Option<&str>,
-    ) -> Result<Option<String>> {
         let mut ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
             .with_description(&self.meta.description)
             .with_sandbox(self.sandbox.clone())
