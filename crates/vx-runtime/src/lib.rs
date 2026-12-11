@@ -14,6 +14,7 @@
 //! Heavy implementations are in separate functional-domain crates:
 //! - `vx-runtime-http`: HTTP client, download manager, installer (~25-35s compile time)
 //! - `vx-runtime-archive`: Archive extraction utilities (~30-40s compile time)
+//! - `vx-rez-adapter`: optional Rez bundle activation (`rez-bundles` feature)
 //!
 //! Providers only need this crate. Only `vx-cli` needs `vx-runtime-http`.
 //!
@@ -60,6 +61,7 @@ pub mod region;
 pub mod registry;
 pub mod runtime;
 pub mod shim;
+pub mod shim_registry;
 #[cfg(any(feature = "testing", test))]
 pub mod testing;
 pub mod traits;
@@ -92,7 +94,11 @@ pub use runtime::{
     RuntimeVersioning,
     VerificationResult,
 };
-pub use shim::{Shim, ShimBuilder, ShimType, create_shim};
+pub use shim::{Shim, ShimBuilder, ShimType, VX_SHIM_MARKER, create_shim};
+pub use shim_registry::{
+    CommandShim, ShimRegistry, create_command_shim, create_command_shim_in_home,
+    validate_command_shim_name,
+};
 pub use traits::{
     CommandExecutor, CorePathProvider, FileSystem, HttpClient, Installer, PathProvider,
 };
@@ -131,8 +137,9 @@ pub use constraints::{
 // Manifest-driven runtimes (RFC 0021)
 pub use manifest_runtime::{
     DetectionConfig as ManifestDetectionConfig, ExecutePathFn, InstallStrategy,
-    ManifestDrivenRuntime, PostExtractFn, ProvidedTool, ProviderSource, ScriptType,
-    ShellDefinition, SystemDepType, SystemDependency, SystemDepsConfig,
+    ManifestDrivenRuntime, PostExtractFn, ProvidedTool, ProviderSource, RezBundleFn,
+    RezBundleRequest, ScriptType, ShellDefinition, SystemDepType, SystemDependency,
+    SystemDepsConfig,
 };
 pub use provider_loader::{
     LoadedProvider, ProviderLoader as ManifestProviderLoader, ProviderLoaderConfig,

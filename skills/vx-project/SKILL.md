@@ -200,8 +200,7 @@ vx ai check --fix    # refresh stale vx-builtin copies, drop project duplicates
 
 A repository that ships no skills of its own needs neither scope pinned — prefer
 the global install and keep the repo free of skill copies. See the
-**vx-repo-contract** skill for the repository layout rules. Rust pinning has its
-own rules — see **Rust Version Resolution** below.
+**vx-repo-contract** skill for the repository layout rules.
 
 ### `[scripts]` vs `justfile`: pick one task surface
 
@@ -457,7 +456,6 @@ vx init --template my-template
     └── post_setup.sh
 ```
 
-
 ---
 
 ## Delivery Surface — External Systems Are Evidence
@@ -476,5 +474,5 @@ surface. The conclusion has to land where the work is tracked.
 - **Collect results in the foreground.** A queued or pending state is a handoff,
   not a completion; never end a turn "standing by" for background work.
 
-For agents running in the Monica platform the delivery surface is Monica — the
-issue comment plus issue metadata. A PR comment alone delivers nothing.
+Concretely: the delivery surface is the team's issue or task tracker — the
+issue comment plus its metadata. A PR comment alone delivers nothing.
