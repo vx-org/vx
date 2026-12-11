@@ -64,37 +64,25 @@ pub fn binary_name() -> &'static str {
 
 /// Get the vx binary path
 pub fn vx_binary() -> PathBuf {
-    // Check VX_BINARY environment variable first (for CI artifact-based testing)
-    if let Ok(path) = std::env::var("VX_BINARY") {
-        let p = PathBuf::from(&path);
-        if p.exists() {
-            return p;
-        }
+    if let Some(path) = std::env::var_os("VX_BINARY") {
+        let path = std::fs::canonicalize(path).expect("VX_BINARY must name an existing binary");
+        assert!(path.is_file(), "VX_BINARY must name a file");
+        return path;
     }
 
-    let cargo_target = std::env::var("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("target"));
-
-    // Check release build first (CI uses release)
-    let release_binary = cargo_target.join("release").join(binary_name());
-    if release_binary.exists() {
-        return release_binary;
+    // vx-cli is a library; the workspace binary shares the test profile directory.
+    let mut path = std::env::current_exe().expect("test executable must have a path");
+    path.pop();
+    if path.ends_with("deps") {
+        path.pop();
     }
-
-    // Check debug build
-    let debug_binary = cargo_target.join("debug").join(binary_name());
-    if debug_binary.exists() {
-        return debug_binary;
-    }
-
-    // Fall back to system PATH
-    PathBuf::from(binary_name())
+    path.push(binary_name());
+    path
 }
 
-/// Check if vx binary is available
+/// Check if the selected vx binary is available
 pub fn vx_available() -> bool {
-    vx_binary().exists() || Command::new("vx").arg("--version").output().is_ok()
+    vx_binary().is_file()
 }
 
 // ============================================================================
@@ -306,19 +294,22 @@ impl OutputCapture {
     }
 
     fn diagnostic(&self) -> String {
+        // Retain a bounded prefix of each stream so a verbose child cannot
+        // inflate the error. Mark truncation explicitly so callers can tell a
+        // complete capture from a clipped one.
         const MAX_DIAGNOSTIC_BYTES: usize = 4096;
         let bytes = self.bytes.lock().unwrap_or_else(|error| error.into_inner());
         let count = bytes.len().min(MAX_DIAGNOSTIC_BYTES);
-        let truncated = if count < bytes.len() {
-            ", truncated"
+        let marker = if count < bytes.len() {
+            "\n[output truncated at 4 KiB]"
         } else {
             ""
         };
         format!(
-            "\n{} ({} bytes{truncated}):\n{}",
+            "\n{} (first 16 KiB):\n{}{}",
             self.name,
-            bytes.len(),
-            String::from_utf8_lossy(&bytes[..count])
+            String::from_utf8_lossy(&bytes[..count]),
+            marker
         )
     }
 }

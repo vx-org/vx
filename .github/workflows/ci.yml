@@ -51,6 +51,8 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       ci: ${{ steps.filter.outputs.ci }}
       scripts: ${{ steps.filter.outputs.scripts }}
+      # Audit inputs: changes here must run the gate even when no Rust crate changed.
+      audit: ${{ steps.filter.outputs.audit }}
 
       # Crate-level changes
       core: ${{ steps.filter.outputs.core }}
@@ -86,6 +88,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Validate installer CI contract
+        run: python3 -m unittest discover -s scripts/tests -p "test_installer_extended_formats_workflow.py" -v
 
       - name: Detect file changes
         id: filter
@@ -145,7 +150,11 @@ jobs:
             fi
           fi
 
-          CHANGED=$(git diff --name-only "$BASE" HEAD)
+          # --no-renames is required: with rename detection on, moving an audit
+          # input (e.g. .cargo/audit.toml -> docs/audit.toml) reports only the
+          # destination, so the old path never matches the audit pattern and the
+          # gate can be skipped while CI Success still reports green.
+          CHANGED=$(git diff --name-only --no-renames "$BASE" HEAD)
 
           CHANGED_COUNT=$(printf '%s' "$CHANGED" | grep -c . || true)
 
@@ -273,6 +282,10 @@ jobs:
           echo "docs=$(check_pattern '^docs/')" >> $GITHUB_OUTPUT
           echo "ci=$(check_pattern '^(\.github/workflows/|action\.yml)')" >> $GITHUB_OUTPUT
           echo "scripts=$(check_pattern '^(scripts/|install.*\.(sh|ps1))')" >> $GITHUB_OUTPUT
+          # Anything that can change the audit result or how it is invoked must
+          # trigger the gate. Otherwise a lockfile/advisory/justfile-only change
+          # skips the audit while the aggregate CI Success still reports green.
+          echo "audit=$(check_pattern '^(\.cargo/audit\.toml|justfile|Cargo\.(toml|lock)|\.github/workflows/(ci|security-audit)\.yml)$')" >> $GITHUB_OUTPUT
           echo "core=$(check_pattern '^crates/vx-core/')" >> $GITHUB_OUTPUT
           echo "paths=$(check_pattern '^crates/vx-paths/')" >> $GITHUB_OUTPUT
           echo "runtime=$(check_pattern '^crates/vx-runtime/')" >> $GITHUB_OUTPUT
@@ -749,7 +762,7 @@ jobs:
       # incidental one, so the suite keeps its only hard Go assertions.
       - name: Setup Go
         if: runner.os == 'Linux'
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27.1'
           cache: false
@@ -770,6 +783,7 @@ jobs:
           cargo nextest run --no-fail-fast ${{ needs.detect-changes.outputs.test_packages }}
         env:
           CARGO_TARGET_DIR: target
+          VX_BINARY: ${{ github.workspace }}/bin/${{ matrix.platform.binary }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Report flaky tests
@@ -907,13 +921,18 @@ jobs:
       # relying on the runner image's incidental install.
       - name: Setup Go
         if: runner.os == 'Linux'
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v7
         with:
           go-version: '1.27.1'
           cache: false
 
-      - name: Preinstall Node.js on Windows
-        if: runner.os == 'Windows'
+      # Node is preinstalled so the `node` / `cross_tool` e2e groups never race
+      # to download a toolchain. Every one of those tests spawns `vx node ...`
+      # with a 300s per-test timeout, so a stalled download on an unprimed
+      # runner fails the test instead of the product. Windows already did this;
+      # Linux did not, and on the run that motivated this change the Linux job
+      # logged 14 such timeouts while the Windows job logged none.
+      - name: Preinstall Node.js
         shell: bash
         run: vx node --version
 
@@ -922,6 +941,7 @@ jobs:
         run: cargo nextest run --workspace --no-fail-fast
         env:
           CARGO_TARGET_DIR: target
+          VX_BINARY: ${{ github.workspace }}/bin/${{ matrix.platform.binary }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Report flaky tests
@@ -933,6 +953,75 @@ jobs:
         run: |
           if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
           "$PY" scripts/summarize_nextest_flaky.py --junit target/nextest/default/junit.xml
+
+  # The default workspace suite does not enable extended-formats. Keep the
+  # archive safety/functional regressions independent of the network-heavy CLI
+  # suite and coverage, so a timeout there cannot hide an untested installer.
+  test-installer-extended-formats:
+    name: Installer extended formats (${{ matrix.platform.name }})
+    runs-on: ${{ matrix.platform.os }}
+    needs: [detect-changes, build-vx]
+    if: needs.detect-changes.outputs.should_test == 'true'
+    timeout-minutes: 25
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: ${{ github.workspace }}/.cache/sccache
+
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: Linux
+            os: ubuntu-latest
+            artifact: vx-linux-x64
+            binary: vx
+          - name: Windows
+            os: windows-latest
+            artifact: vx-windows-x64
+            binary: vx.exe
+          - name: macOS
+            os: macos-latest
+            artifact: vx-macos-x64
+            binary: vx
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download vx binary
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.platform.artifact }}
+          path: ./bin
+
+      - name: Setup vx
+        shell: bash
+        run: |
+          chmod +x ./bin/${{ matrix.platform.binary }} 2>/dev/null || true
+          echo "${{ github.workspace }}/bin" >> $GITHUB_PATH
+
+      - name: Setup Rust + sccache
+        uses: ./.github/actions/setup-rust-sccache
+        with:
+          shared-key: installer-extended-formats
+          install-nextest: "true"
+
+      - name: Run native 7z and SFX regressions
+        shell: bash
+        # This runs the real extractor against generated archives, including
+        # traversal rejection on all three OSes and symlink rejection on Unix.
+        # Fail if feature/configuration drift leaves zero tests selected, and do
+        # not turn a filesystem-safety regression into a pass through retries.
+        run: >-
+          vx cargo nextest run --locked -p vx-installer
+          --features extended-formats --test sevenz_sfx_tests
+          --no-fail-fast --no-tests fail --retries 0
+
+      - name: Run public archive 7z path regressions
+        shell: bash
+        run: >-
+          vx cargo nextest run --locked -p vx-runtime-archive
+          --features extended-formats --test sevenz_path_tests
+          --no-fail-fast --no-tests fail --retries 0
 
   # ============================================================================
   # Stage 5: Cross-compilation (PR only, skip on main since release builds cover it)
@@ -1013,7 +1102,9 @@ jobs:
     name: Security Audit
     runs-on: ubuntu-latest
     needs: detect-changes
-    if: needs.detect-changes.outputs.should_build == 'true'
+    # Run for any audit input in addition to the normal build triggers: a change
+    # confined to .cargo/audit.toml or the justfile must not skip the gate.
+    if: needs.detect-changes.outputs.should_build == 'true' || needs.detect-changes.outputs.audit == 'true'
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -1161,6 +1252,7 @@ jobs:
       - code-quality
       - test-targeted
       - test-full
+      - test-installer-extended-formats
       - provider-static
       - cross-build
       - security-audit
@@ -1224,8 +1316,29 @@ jobs:
           check_job "build-vx" "${{ needs.build-vx.result }}"
           check_job "code-quality" "${{ needs.code-quality.result }}"
           check_job "test-targeted" "${{ needs.test-targeted.result }}"
+
+          # Once Rust/CI changes select installer regressions, skipped is not a
+          # pass either: all three native matrix legs must have actually run.
+          if [[ "${{ needs.detect-changes.outputs.should_test }}" == "true" &&
+                "${{ needs.test-installer-extended-formats.result }}" != "success" ]]; then
+            echo "- ❌ test-installer-extended-formats (required but not successful)" >> $GITHUB_STEP_SUMMARY
+            failed=1
+          else
+            check_job "test-installer-extended-formats" "${{ needs.test-installer-extended-formats.result }}"
+          fi
           check_job "provider-static" "${{ needs.provider-static.result }}"
-          check_job "security-audit" "${{ needs.security-audit.result }}"
+
+          # An audit input changed, so the gate was required to run. If change
+          # detection missed it (e.g. a rename) and the job was skipped, that is
+          # the false-green this gate exists to prevent: fail instead of
+          # accepting "skipped" as a pass. A cancelled audit never ran either.
+          if [[ "${{ needs.detect-changes.outputs.audit }}" == "true" &&
+                "${{ needs.security-audit.result }}" != "success" ]]; then
+            echo "- ❌ security-audit (required by audit input change but ${{ needs.security-audit.result }})" >> $GITHUB_STEP_SUMMARY
+            failed=1
+          else
+            check_job "security-audit" "${{ needs.security-audit.result }}"
+          fi
 
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "### Conditional Jobs" >> $GITHUB_STEP_SUMMARY

@@ -523,9 +523,7 @@ impl ProviderHandle {
 
     /// Get the executable path for a specific version.
     ///
-    /// Uses convention-based path scanning. Previously this called
-    /// `get_execute_path(ctx, version)` in provider.star, but since no
-    /// provider.star defines that function, we use the convention directly.
+    /// Checks conventional locations and the path declared by the provider.
     ///
     /// Corresponds to `vx where <tool>@<version>`
     pub fn get_execute_path(&self, version: &str) -> Option<PathBuf> {
@@ -729,8 +727,25 @@ impl ProviderHandle {
         }
 
         for candidate in &candidates {
-            if candidate.exists() {
+            if candidate.is_file() {
                 return Some(candidate.clone());
+            }
+        }
+
+        if let Ok(Some(declared)) = self
+            .star
+            .evaluate_execute_path(version, self.runtime_name.as_deref())
+        {
+            let path = PathBuf::from(declared);
+            let matches_runtime = self.runtime_name.as_deref().is_none_or(|runtime| {
+                runtime == self.name
+                    || path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .is_some_and(|stem| stem.eq_ignore_ascii_case(&exe_name))
+            });
+            if matches_runtime && path.starts_with(&version_dir) && path.is_file() {
+                return Some(path);
             }
         }
 
