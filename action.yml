@@ -72,7 +72,6 @@ runs:
         mkdir -p "$INSTALL_DIR"
 
         # Add to PATH immediately for current step and subsequent steps
-        echo "$INSTALL_DIR" >> $GITHUB_PATH
         export PATH="$INSTALL_DIR:$PATH"
 
         # Add vx managed tools bin directory to PATH
@@ -80,10 +79,17 @@ runs:
         mkdir -p "$VX_BIN_DIR"
         echo "$VX_BIN_DIR" >> $GITHUB_PATH
         export PATH="$VX_BIN_DIR:$PATH"
+        echo "$INSTALL_DIR" >> $GITHUB_PATH
+        export PATH="$INSTALL_DIR:$PATH"
 
-        # Skip download if already cached
-        if [ -f "$INSTALL_DIR/vx" ]; then
-          echo "vx already installed (from cache)"
+        requested="${VX_VERSION#vx-v}"
+        requested="${requested#v}"
+        installed=""
+        if [ -x "$INSTALL_DIR/vx" ]; then
+          installed=$("$INSTALL_DIR/vx" --version 2>/dev/null | awk 'NR == 1 && $1 == "vx" {print $2}' || true)
+        fi
+        if [ -n "$installed" ] && { [ "$requested" = "latest" ] || [ "$installed" = "$requested" ]; }; then
+          echo "Reusing vx $installed"
         else
           echo "Installing vx via install.sh..."
 
@@ -96,8 +102,13 @@ runs:
           bash "${{ github.action_path }}/install.sh"
         fi
 
-        # Verify installation
-        "$INSTALL_DIR/vx" --version
+        # Verify the actual binary, including after installation.
+        installed=$("$INSTALL_DIR/vx" --version | awk 'NR == 1 && $1 == "vx" {print $2}')
+        if [ -z "$installed" ] || { [ "$requested" != "latest" ] && [ "$installed" != "$requested" ]; }; then
+          echo "::error::Requested vx $requested, but installed vx version is ${installed:-unknown}"
+          exit 1
+        fi
+        echo "vx version: $installed"
 
         # Export for subsequent steps
         echo "VX_INSTALL_DIR=$INSTALL_DIR" >> $GITHUB_ENV
@@ -120,7 +131,6 @@ runs:
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
         # Add to PATH immediately for current step and subsequent steps
-        $InstallDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         $env:PATH = "$InstallDir;$env:PATH"
 
         # Add vx managed tools bin directory to PATH
@@ -128,12 +138,20 @@ runs:
         New-Item -ItemType Directory -Path $VxBinDir -Force | Out-Null
         $VxBinDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
         $env:PATH = "$VxBinDir;$env:PATH"
+        $InstallDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        $env:PATH = "$InstallDir;$env:PATH"
 
         $vxPath = "$InstallDir\vx.exe"
 
-        # Skip download if already cached
-        if (Test-Path $vxPath) {
-          Write-Host "vx already installed (from cache)"
+        $requested = $env:VX_VERSION -replace '^(vx-)?v', ''
+        $installed = $null
+        if (Test-Path -LiteralPath $vxPath) {
+          $versionOutput = @(& $vxPath --version 2>$null)
+          $versionLine = $versionOutput | Select-Object -First 1
+          if ($LASTEXITCODE -eq 0 -and $versionLine -match '^vx\s+(\S+)') { $installed = $Matches[1] }
+        }
+        if ($installed -and ($requested -eq 'latest' -or $installed -eq $requested)) {
+          Write-Host "Reusing vx $installed"
         } else {
           Write-Host "Installing vx via install.ps1..."
 
@@ -144,8 +162,17 @@ runs:
           & "${{ github.action_path }}\install.ps1"
         }
 
-        # Verify installation
-        & $vxPath --version
+        # Verify the actual binary, including after installation.
+        $versionOutput = @(& $vxPath --version)
+        $versionLine = $versionOutput | Select-Object -First 1
+        if ($LASTEXITCODE -ne 0 -or $versionLine -notmatch '^vx\s+(\S+)') {
+          throw 'Could not determine the installed vx version'
+        }
+        $installed = $Matches[1]
+        if ($requested -ne 'latest' -and $installed -ne $requested) {
+          throw "Requested vx $requested, but installed vx version is $installed"
+        }
+        Write-Host "vx version: $installed"
 
         # Export for subsequent steps
         "VX_INSTALL_DIR=$InstallDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -166,6 +193,9 @@ runs:
           export PATH="$HOME/.local/bin:$PATH"
         fi
         export PATH="$HOME/.vx/bin:$PATH"
+        if [ -n "$VX_INSTALL_DIR" ]; then
+          export PATH="$VX_INSTALL_DIR:$PATH"
+        fi
 
         VERSION=$(vx --version | head -1 | awk '{print $2}')
         echo "version=$VERSION" >> $GITHUB_OUTPUT

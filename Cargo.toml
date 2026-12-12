@@ -135,7 +135,7 @@ rstest = "0.27"
 
 
 [workspace.package]
-version = "0.9.37"                                                # x-release-please-version
+version = "0.9.39"                                                # x-release-please-version
 edition = "2024"
 description = "Universal Development Tool Manager"
 license = "MIT"
@@ -214,6 +214,7 @@ vx-bridge = { path = "crates/vx-bridge" }
 workspace-hack = { path = "crates/workspace-hack" }
 
 # External dependencies
+vx-rez-adapter = { git = "https://github.com/vx-org/vx-rez-adapter", rev = "2134ed913f65cf1964e035b8eeb39bbec3cedafc" }
 clap = { version = "4.4", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.0"

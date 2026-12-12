@@ -48,7 +48,7 @@ def github_asset_url(owner, repo, tag, asset_name):
 # Factory: fetch_versions
 # ---------------------------------------------------------------------------
 
-def make_fetch_versions(owner, repo, include_prereleases = False, tag_prefix = None):
+def make_fetch_versions(owner, repo, include_prereleases = False, tag_prefix = None, include_versions = None):
     """Return a fetch_versions(ctx) function bound to a specific GitHub repo.
 
     This is the primary "inheritance" mechanism: a provider that only needs
@@ -65,6 +65,7 @@ def make_fetch_versions(owner, repo, include_prereleases = False, tag_prefix = N
         tag_prefix:          Optional tag prefix to strip when extracting versions.
                              E.g. tag_prefix = "ripgrep-" turns tag "ripgrep-15.1.0"
                              into version "15.1.0". When None, strips leading "v".
+        include_versions:    Reviewed versions supplied by another package repository.
 
     Returns:
         A function with signature: fetch_versions(ctx) -> list[VersionInfo]
@@ -74,6 +75,12 @@ def make_fetch_versions(owner, repo, include_prereleases = False, tag_prefix = N
         versions = releases_to_versions(releases)
         if tag_prefix != None and type(versions) == type({}):
             versions["tag_prefix"] = tag_prefix
+        if include_versions:
+            if type(versions) == type({}):
+                versions["include_versions"] = include_versions
+            else:
+                known = [entry["version"] for entry in versions]
+                versions = versions + [{"version": version} for version in include_versions if version not in known]
         return versions
 
     return fetch_versions

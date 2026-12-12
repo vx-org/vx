@@ -125,7 +125,9 @@ def fetch_json_versions(ctx, url, transform, headers = {}):
     Providers may add version_filter = "numeric" to the returned descriptor
     to retain only dotted numeric releases after normalization. Optional
     exclude_version_suffixes lists normalized suffixes to skip, such as KDE's
-    numeric beta/RC patch suffixes. Other providers retain existing behavior.
+    numeric beta/RC patch suffixes. exclude_versions lists exact normalized
+    versions that the source advertises before its official download service.
+    Other providers retain existing behavior.
 
     This function does NOT make a real HTTP request. It returns a descriptor
     dict that the Rust runtime resolves.
@@ -171,6 +173,29 @@ def fetch_json_versions(ctx, url, transform, headers = {}):
         "url":       url,
         "transform": transform,
         "headers":   headers,
+    }
+
+def fetch_html_versions(ctx, url, href_prefix, filename_prefix, filename_suffix):
+    """Describe dotted numeric versions linked on an official download page.
+
+    The Rust runtime matches literal anchor hrefs under href_prefix (an
+    absolute HTTP(S) directory ending in /) and extracts versions between
+    filename_prefix and filename_suffix in each linked basename. It accepts
+    quoted or unquoted href attributes, ignores comments and raw-text elements,
+    and does not interpret entities or encoded paths. Only published matching
+    asset links count; source tags and page text do not. No match or an HTTP
+    error fails instead of substituting a source-tag version list.
+
+    Select platform-specific filename literals using ctx.platform. Version
+    caches for this descriptor are isolated by OS and architecture. Optional
+    exclude_version_suffixes may be added to the returned descriptor.
+    """
+    return {
+        "__type": "fetch_html_versions",
+        "url": url,
+        "href_prefix": href_prefix,
+        "filename_prefix": filename_prefix,
+        "filename_suffix": filename_suffix,
     }
 
 def releases_to_versions(releases, tag_key = "tag_name"):

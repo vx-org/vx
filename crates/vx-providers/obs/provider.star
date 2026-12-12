@@ -1,4 +1,6 @@
 # Official Windows portable ZIPs; macOS/Linux use their system packages.
+load("@vx//stdlib:rez.star", "rez_bundle_source")
+
 load("@vx//stdlib:provider.star", "runtime_def", "github_permissions", "pkg_strategy", "apt_install", "system_install_strategies")
 load("@vx//stdlib:github.star", "make_fetch_versions", "github_asset_url")
 load("@vx//stdlib:env.star", "env_prepend")
@@ -62,3 +64,17 @@ def environment(ctx, _version):
     if ctx.platform.os == "windows":
         return [env_prepend("PATH", ctx.install_dir + "/bin/64bit")]
     return []
+
+# OBS is distributed as portable archives / system packages, not as a published
+# Rez package. Keep the descriptor declared but inactive so the runtime bridge
+# continues to use the ordinary install pipeline.
+_REZ_SDK = rez_bundle_source(
+    "vx-org",
+    "vx-rez-packages",
+    "obs",
+    published = False,
+)
+rez_fetch_versions = _REZ_SDK["fetch_versions"]
+rez_download_url = _REZ_SDK["download_url"]
+rez_install_layout = _REZ_SDK["install_layout"]
+rez_bundle = _REZ_SDK["rez_bundle"]
