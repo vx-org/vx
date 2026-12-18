@@ -1483,6 +1483,22 @@ impl Runtime for ManifestDrivenRuntime {
             return Ok(None);
         };
         request.repository = store.join(request.repository);
+        // A provider may publish a Rez bundle while also installing a portable
+        // payload into the same store directory (Python 3.7.9 is one such case).
+        // Keep a clean portable install from being activated as a bundle by
+        // requiring the bundle payload to actually be present, mirroring the
+        // guard in prepare_execution().
+        if let Some(ref required) = request.required_package_path
+            && !request.repository.join(required).is_file()
+        {
+            debug!(
+                "Skipping installed Rez bundle for {} {}: bundle payload {} is not installed",
+                self.name,
+                version,
+                required.display()
+            );
+            return Ok(None);
+        }
         Ok(Some(request))
     }
 

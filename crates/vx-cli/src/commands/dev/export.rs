@@ -158,7 +158,10 @@ pub async fn generate_env_export(config: &ConfigView, format: ExportFormat) -> R
     Ok(output)
 }
 
-fn validate_exports(
+/// Validate that export entries are portable across supported shells.
+///
+/// Exposed for integration tests under `crates/vx-cli/tests/`.
+pub fn validate_exports(
     format: ExportFormat,
     paths: &[String],
     vars: &HashMap<String, String>,
@@ -392,7 +395,13 @@ function global:prompt {{
     output
 }
 
-fn generate_batch_export(path_entries: &[String], env_vars: &HashMap<String, String>) -> String {
+/// Generate a Windows batch activation script.
+///
+/// Exposed for integration tests under `crates/vx-cli/tests/`.
+pub fn generate_batch_export(
+    path_entries: &[String],
+    env_vars: &HashMap<String, String>,
+) -> String {
     let mut output = String::new();
 
     // Header comment
@@ -448,7 +457,10 @@ fn generate_batch_export(path_entries: &[String], env_vars: &HashMap<String, Str
     output
 }
 
-fn generate_github_actions_export(
+/// Generate a GitHub Actions (`GITHUB_ENV` / `GITHUB_PATH`) activation script.
+///
+/// Exposed for integration tests under `crates/vx-cli/tests/`.
+pub fn generate_github_actions_export(
     path_entries: &[String],
     env_vars: &HashMap<String, String>,
 ) -> String {
@@ -482,32 +494,4 @@ fn generate_github_actions_export(
         output.push_str(&format!("export {}={}\n", key, quote_arg(value)));
     }
     output
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn export_rejects_unrepresentable_names_and_batch_values() {
-        let invalid_name = HashMap::from([("MY VAR".to_owned(), "value".to_owned())]);
-        assert!(validate_exports(ExportFormat::Shell, &[], &invalid_name).is_err());
-        for value in ["two\nlines", "two\rlines", "a\"b", "!flag!"] {
-            let vars = HashMap::from([("TOOL".to_owned(), value.to_owned())]);
-            assert!(validate_exports(ExportFormat::Batch, &[], &vars).is_err());
-        }
-        let vars = HashMap::from([("TOOL".to_owned(), "%PATH%".to_owned())]);
-        assert!(generate_batch_export(&[], &vars).contains("TOOL=%%PATH%%"));
-    }
-
-    #[test]
-    fn github_export_keeps_multiline_values_in_one_record() {
-        let value = "first\nVX_ENV_EOF\nsecond";
-        let vars = HashMap::from([("PACKAGE".to_owned(), value.to_owned())]);
-        let script = generate_github_actions_export(&[], &vars);
-        assert!(script.contains("PACKAGE<<VX_ENV_EOF_\nfirst\nVX_ENV_EOF\nsecond\nVX_ENV_EOF_"));
-        assert!(
-            validate_exports(ExportFormat::GithubActions, &["a\nb".to_owned()], &vars).is_err()
-        );
-    }
 }
