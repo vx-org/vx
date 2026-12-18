@@ -7,10 +7,61 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use anyhow::{Result, bail};
+use async_trait::async_trait;
 use vx_runtime::{
-    ExecutionContext, ManifestDrivenRuntime, ProviderSource, RealCommandExecutor, RezBundleRequest,
-    Runtime,
+    ExecutionContext, HttpClient, Installer, ManifestDrivenRuntime, ProviderSource,
+    RealCommandExecutor, RealFileSystem, RealPathProvider, RezBundleRequest, Runtime,
+    RuntimeContext,
 };
+
+struct NoopHttpClient;
+
+#[async_trait]
+impl HttpClient for NoopHttpClient {
+    async fn get(&self, _url: &str) -> Result<String> {
+        bail!("HTTP is not used by this test")
+    }
+
+    async fn get_json_value(&self, _url: &str) -> Result<serde_json::Value> {
+        bail!("HTTP is not used by this test")
+    }
+
+    async fn download(&self, _url: &str, _dest: &Path) -> Result<()> {
+        bail!("HTTP is not used by this test")
+    }
+
+    async fn download_with_progress(
+        &self,
+        _url: &str,
+        _dest: &Path,
+        _on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<()> {
+        bail!("HTTP is not used by this test")
+    }
+}
+
+struct NoopInstaller;
+
+#[async_trait]
+impl Installer for NoopInstaller {
+    async fn extract(&self, _archive: &Path, _dest: &Path) -> Result<()> {
+        bail!("installation is not used by this test")
+    }
+
+    async fn download_and_extract(&self, _url: &str, _dest: &Path) -> Result<()> {
+        bail!("installation is not used by this test")
+    }
+}
+
+fn runtime_context(base: &Path) -> RuntimeContext {
+    RuntimeContext::new(
+        Arc::new(RealPathProvider::with_base_dir(base)),
+        Arc::new(NoopHttpClient),
+        Arc::new(RealFileSystem::new()),
+        Arc::new(NoopInstaller),
+    )
+}
 
 #[test]
 fn rez_bundle_preparation_resolves_the_program_and_inherits_the_parent_environment() {
@@ -188,6 +239,89 @@ fn missing_required_bundle_payload_skips_activation_and_uses_the_portable_runtim
     assert!(prepared.env_vars.is_empty());
 }
 
+#[test]
+fn installed_rez_bundle_skips_a_portable_only_store_directory() {
+    // A project pin that resolved to a portable-only install shares its store
+    // directory with a published bundle. Without the bundle payload on disk,
+    // installed_rez_bundle() must not offer it for project activation.
+    let temporary = tempfile::tempdir().expect("temporary directory should be created");
+    let store = temporary
+        .path()
+        .join("store")
+        .join("tool-rez")
+        .join("1.0.0");
+    fs::create_dir_all(&store).expect("store directory should be created");
+    // No package.py is written: this is a clean portable install.
+
+    let runtime = ManifestDrivenRuntime::new("tool", "test", ProviderSource::BuiltIn)
+        .with_store_name("tool-rez")
+        .with_rez_bundle(move |version| {
+            Box::pin(async move {
+                Ok(Some(
+                    RezBundleRequest::new(
+                        "bundle",
+                        [format!("tool-{version}")],
+                        host_platform(),
+                        host_architecture(),
+                        "vx-rez-runtime-test-tool",
+                    )
+                    .with_required_package_path("tool/1.0.0/package.py"),
+                ))
+            })
+        });
+    let context = runtime_context(temporary.path());
+
+    let bundle = tokio_test::block_on(runtime.installed_rez_bundle("1.0.0", &context))
+        .expect("a missing Rez payload must not be an error");
+    assert!(
+        bundle.is_none(),
+        "a portable-only directory must be skipped"
+    );
+}
+
+#[test]
+fn installed_rez_bundle_returns_a_request_when_the_payload_exists() {
+    let temporary = tempfile::tempdir().expect("temporary directory should be created");
+    let store = temporary
+        .path()
+        .join("store")
+        .join("tool-rez")
+        .join("1.0.0");
+    let repository = store.join("bundle");
+    let package = repository.join("tool").join("1.0.0").join("package.py");
+    fs::create_dir_all(package.parent().expect("package parent should exist"))
+        .expect("package directory should be created");
+    fs::write(&package, "name = \"tool\"\nversion = \"1.0.0\"\n")
+        .expect("package definition should be written");
+
+    let runtime = ManifestDrivenRuntime::new("tool", "test", ProviderSource::BuiltIn)
+        .with_store_name("tool-rez")
+        .with_rez_bundle(move |version| {
+            Box::pin(async move {
+                Ok(Some(
+                    RezBundleRequest::new(
+                        "bundle",
+                        [format!("tool-{version}")],
+                        host_platform(),
+                        host_architecture(),
+                        "vx-rez-runtime-test-tool",
+                    )
+                    .with_required_package_path("tool/1.0.0/package.py"),
+                ))
+            })
+        });
+    let context = runtime_context(temporary.path());
+
+    let bundle = tokio_test::block_on(runtime.installed_rez_bundle("1.0.0", &context))
+        .expect("an installed Rez bundle should resolve");
+    let bundle = bundle.expect("a bundle with its payload present must be returned");
+    assert_eq!(bundle.repository, repository);
+    assert_eq!(
+        bundle.required_package_path.as_deref(),
+        Some(Path::new("tool/1.0.0/package.py"))
+    );
+}
+
 #[cfg(windows)]
 fn assert_same_path(actual: &Path, expected: &Path) {
     assert!(
@@ -207,4 +341,66 @@ fn assert_same_path(actual: &Path, expected: &Path) {
 #[cfg(unix)]
 fn assert_same_path(actual: &Path, expected: &Path) {
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn project_bundles_share_one_resolve_and_explicit_parent_environment() {
+    let a = BundleFixture::new();
+    let b = BundleFixture::new();
+    a.write_host_packages();
+    b.write_host_packages();
+    a.write_package(
+        "first",
+        "1",
+        "def commands():\n    env.FIRST = \"active\"\n",
+    );
+    b.write_package(
+        "second",
+        "2",
+        "def commands():\n    env.SECOND = \"active\"\n",
+    );
+    let bundles = [
+        RezBundleRequest::new(
+            a.repository(),
+            ["first-1"],
+            host_platform(),
+            host_architecture(),
+            "first",
+        ),
+        RezBundleRequest::new(
+            b.repository(),
+            ["second-2"],
+            host_platform(),
+            host_architecture(),
+            "second",
+        ),
+    ];
+    let parent = HashMap::from([("PROJECT_VALUE".to_owned(), "kept".to_owned())]);
+    let env = tokio_test::block_on(vx_runtime::manifest_runtime::activate_rez_bundles(
+        &bundles, parent,
+    ))
+    .expect("both package definitions resolve together");
+    assert_eq!(env["PROJECT_VALUE"], "kept");
+    assert_eq!(env["FIRST"], "active");
+    assert_eq!(env["SECOND"], "active");
+    assert!(env["REZ_USED_RESOLVE"].contains("first-1"));
+    assert!(env["REZ_USED_RESOLVE"].contains("second-2"));
+}
+
+#[test]
+fn project_activation_propagates_missing_requirements() {
+    let fixture = BundleFixture::new();
+    fixture.write_host_packages();
+    let bundle = RezBundleRequest::new(
+        fixture.repository(),
+        ["absent-1"],
+        host_platform(),
+        host_architecture(),
+        "absent",
+    );
+    let result = tokio_test::block_on(vx_runtime::manifest_runtime::activate_rez_bundles(
+        &[bundle],
+        HashMap::new(),
+    ));
+    assert!(result.is_err());
 }

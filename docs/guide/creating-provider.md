@@ -439,3 +439,24 @@ def download_url(ctx, version):
 - [provider.star Reference](./provider-star-reference.md) — Complete DSL reference with all stdlib modules
 - [Starlark Providers — Advanced](./starlark-providers.md) — Multi-runtime providers, hooks, system integration
 - [Command Syntax Rules](./command-syntax-rules.md) — How commands are parsed and routed
+
+## Review a provider for Rez bundle migration
+
+Run `vx python scripts/rez_provider_inventory.py` from the repository root to list
+each built-in provider, its current installation hook, its bundled runtimes and
+the Rez releases enabled in source. The source location in each row identifies
+the hook used to classify it. A download hook can select a native installer or a
+portable archive. Inspect its platform and layout branches before choosing a recipe.
+
+For a portable runtime, lock its upstream checksum and Rez definition in the
+runtime recipe. Build each target with the [shared builder](https://github.com/vx-org/vx-rez-packages)
+and run its native smoke test. Exercise the proposed descriptor through a
+project-level `.vx/providers/<name>/provider.star` using an empty `VX_HOME`, an
+existing conventional installation and an offline cache. Verify the package
+environment and the executable returned by `vx which`. Test bundled commands
+such as `npm` and `uvx` with the project pin on their parent runtime.
+
+Enable the reviewed release tag for its tested targets after reading back
+the public assets. Keep the existing version and platform routing for other
+inputs. An ecosystem alias still needs its package manager and a system
+installer still needs the host capabilities declared in its provider.

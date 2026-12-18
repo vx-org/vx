@@ -31,7 +31,10 @@ mod shell;
 mod tools;
 
 pub use args::Args;
-pub use export::{ExportFormat, generate_env_export};
+pub use export::{
+    ExportFormat, generate_batch_export, generate_env_export, generate_github_actions_export,
+    validate_exports,
+};
 pub use handler::build_script_environment;
 pub use handler::handle;
 // Dev shell nesting contract: exposed so the depth/warning helpers can be

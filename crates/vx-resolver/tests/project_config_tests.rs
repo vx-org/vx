@@ -126,6 +126,18 @@ fn test_version_direct_lookup() {
 }
 
 #[rstest]
+#[case("bunx", "bun", "1.3.8")]
+#[case("uvx", "uv", "0.13.12")]
+fn test_bundled_launcher_inherits_parent_version(
+    #[case] launcher: &str,
+    #[case] parent: &str,
+    #[case] version: &str,
+) {
+    let config = config_from(&[(parent, version)]);
+    assert_eq!(config.get_version_with_fallback(launcher), Some(version));
+}
+
+#[rstest]
 fn test_version_with_fallback_bundled() {
     let config = config_from(&[("node", "22")]);
     // npm is bundled with node, should fallback to node's version
