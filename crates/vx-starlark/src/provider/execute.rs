@@ -259,6 +259,67 @@ impl StarlarkProvider {
         }
     }
 
+    pub(super) async fn execute_download_descriptor(
+        &self,
+        ctx: &ProviderContext,
+        version: &str,
+    ) -> Result<Option<vx_runtime::manifest_runtime::DownloadDescriptor>> {
+        let engine = StarlarkEngine::new();
+        let json = match engine.call_function(
+            &self.script_path,
+            &self.script_content,
+            "download_url",
+            ctx,
+            &[serde_json::Value::String(version.to_string())],
+        ) {
+            Ok(json) => json,
+            Err(Error::FunctionNotFound { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if json.is_null() {
+            return Ok(None);
+        }
+        if json.get("__type").and_then(|t| t.as_str()) == Some("rez_bundle_asset") {
+            if json.get("supported").and_then(|s| s.as_bool()) == Some(false) {
+                return Err(Error::EvalError(
+                    json.get("reason")
+                        .and_then(|r| r.as_str())
+                        .unwrap_or("no official Rez bundle is available")
+                        .to_string(),
+                ));
+            }
+            let url = json
+                .get("url")
+                .and_then(|u| u.as_str())
+                .filter(|u| !u.is_empty())
+                .ok_or_else(|| {
+                    Error::EvalError("rez_bundle_asset is missing a download url".into())
+                })?;
+            return Ok(Some(vx_runtime::manifest_runtime::DownloadDescriptor {
+                url: url.to_string(),
+                checksum_url: json
+                    .get("checksum_url")
+                    .and_then(|u| u.as_str())
+                    .map(str::to_string),
+                index_url: json
+                    .get("index_url")
+                    .and_then(|u| u.as_str())
+                    .map(str::to_string),
+            }));
+        }
+        let url = if json.get("__type").and_then(|t| t.as_str()) == Some("github_smart_detect") {
+            Box::pin(self.resolve_smart_detect_descriptor(ctx, &json)).await?
+        } else {
+            json.as_str().map(str::to_string)
+        };
+        Ok(
+            url.map(|url| vx_runtime::manifest_runtime::DownloadDescriptor {
+                url,
+                ..Default::default()
+            }),
+        )
+    }
+
     pub(super) async fn execute_install_layout(
         &self,
         ctx: &ProviderContext,

@@ -595,12 +595,8 @@ impl Installer for RealInstaller {
         // example, NSIS). Explicit archive extensions still take precedence.
         let skip_embedded_archive_detection =
             metadata.contains_key("target_name") && metadata.contains_key("target_dir");
-        let expected_sha256 = metadata.get("sha256").map(String::as_str);
-        if let Some(digest) = expected_sha256
-            && (digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        {
-            anyhow::bail!("Invalid artifact SHA256: expected exactly 64 hexadecimal characters");
-        }
+        let resolved_sha256 = self.resolve_expected_sha256(url, metadata).await?;
+        let expected_sha256 = resolved_sha256.as_deref();
         self.download_and_extract_impl(url, dest, skip_embedded_archive_detection, expected_sha256)
             .await?;
 
@@ -806,6 +802,57 @@ impl Installer for RealInstaller {
 }
 
 impl RealInstaller {
+    async fn resolve_expected_sha256(
+        &self,
+        artifact_url: &str,
+        metadata: &std::collections::HashMap<String, String>,
+    ) -> Result<Option<String>> {
+        use vx_runtime::manifest_runtime::integrity;
+
+        let explicit = metadata.get("sha256").map(String::as_str);
+        if let Some(digest) = explicit
+            && !integrity::is_valid_sha256(digest)
+        {
+            anyhow::bail!("Invalid artifact SHA256: expected exactly 64 hexadecimal characters");
+        }
+        let checksum = if let Some(checksum_url) = metadata.get("checksum_url") {
+            let text = self
+                .http
+                .client
+                .get(checksum_url)
+                .send()
+                .await
+                .with_context(|| format!("failed to fetch checksum metadata from {checksum_url}"))?
+                .error_for_status()?
+                .text()
+                .await?;
+            Some(integrity::parse_checksum_text(&text, artifact_url)?)
+        } else {
+            None
+        };
+        let index = if let Some(index_url) = metadata.get("index_url") {
+            let value = self
+                .http
+                .client
+                .get(index_url)
+                .send()
+                .await
+                .with_context(|| format!("failed to fetch artifact index from {index_url}"))?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?;
+            Some(integrity::find_index_digest(&value, artifact_url)?)
+        } else {
+            None
+        };
+        integrity::merge_expected_sha256(
+            explicit,
+            checksum.as_deref(),
+            index.as_deref(),
+            artifact_url,
+        )
+    }
+
     async fn download_and_extract_impl(
         &self,
         url: &str,

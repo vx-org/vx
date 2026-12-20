@@ -413,6 +413,16 @@ impl StarlarkProvider {
         {
             request = request.with_required_package_path(marker);
         }
+        request = request.with_integrity_urls(
+            asset
+                .get("checksum_url")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+            asset
+                .get("index_url")
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+        );
         Ok(Some(request))
     }
 
@@ -507,6 +517,51 @@ impl StarlarkProvider {
         }
 
         self.execute_download_url(&ctx, version).await
+    }
+
+    pub async fn download_descriptor_for_runtime(
+        &self,
+        version: &str,
+        runtime_name: Option<&str>,
+        platform: Option<&PlatformInfo>,
+    ) -> Result<Option<vx_runtime::manifest_runtime::DownloadDescriptor>> {
+        // Keep descriptor resolution on the same version-date recovery path as
+        // download_url(). python-build-standalone needs this date to construct
+        // its release asset URL on a cold version-cache install.
+        let mut version_date = self.lookup_version_date(version, runtime_name).await;
+        if version_date.is_none() {
+            let mut fetch_ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
+                .with_description(&self.meta.description)
+                .with_sandbox(self.sandbox.clone());
+            if let Some(name) = runtime_name {
+                fetch_ctx = fetch_ctx.with_runtime_name(name);
+            }
+            if let Err(error) = self.execute_fetch_versions(&fetch_ctx).await {
+                debug!(
+                    provider = %self.meta.name,
+                    version = %version,
+                    error = %error,
+                    "fetch_versions failed during descriptor version-date recovery"
+                );
+            } else {
+                version_date = self.lookup_version_date(version, runtime_name).await;
+            }
+        }
+
+        let mut ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
+            .with_description(&self.meta.description)
+            .with_sandbox(self.sandbox.clone())
+            .with_version(version);
+        if let Some(platform) = platform {
+            ctx = ctx.with_platform(platform);
+        }
+        if let Some(date) = version_date {
+            ctx = ctx.with_version_date(date);
+        }
+        if let Some(name) = runtime_name {
+            ctx = ctx.with_runtime_name(name);
+        }
+        self.execute_download_descriptor(&ctx, version).await
     }
 
     /// Call the `install_layout` function and resolve the returned descriptor

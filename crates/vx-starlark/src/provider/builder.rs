@@ -10,7 +10,8 @@ use std::sync::Arc;
 use vx_star_metadata::StarMetadata;
 
 use super::bridge::{
-    make_deps_fn_owned, make_download_url_fn, make_download_url_fn_owned, make_execute_path_fn,
+    make_deps_fn_owned, make_download_descriptor_fn, make_download_descriptor_fn_owned,
+    make_download_url_fn, make_download_url_fn_owned, make_execute_path_fn,
     make_execute_path_fn_owned, make_fetch_versions_fn, make_fetch_versions_fn_owned,
     make_install_layout_fn, make_install_layout_fn_owned, make_post_extract_fn_owned,
     make_rez_bundle_fn, make_version_info_fn_owned,
@@ -139,6 +140,10 @@ pub fn build_runtimes(
                     Arc::clone(&provider_name).to_string(),
                     Arc::clone(&content).to_string(),
                 ))
+                .with_download_descriptor_fn(make_download_descriptor_fn(
+                    Arc::clone(&provider_name).to_string(),
+                    Arc::clone(&content).to_string(),
+                ))
                 .with_install_layout(make_install_layout_fn(
                     Arc::clone(&provider_name).to_string(),
                     Arc::clone(&content).to_string(),
@@ -237,6 +242,11 @@ pub fn build_runtimes(
                         rt_name_owned.clone(),
                     ))
                     .with_download_url(make_download_url_fn_owned(
+                        Arc::clone(&provider_name),
+                        Arc::clone(&content),
+                        rt_name_owned.clone(),
+                    ))
+                    .with_download_descriptor_fn(make_download_descriptor_fn_owned(
                         Arc::clone(&provider_name),
                         Arc::clone(&content),
                         rt_name_owned.clone(),

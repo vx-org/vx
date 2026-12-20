@@ -211,9 +211,14 @@ pub trait Installer: Send + Sync {
         &self,
         url: &str,
         dest: &Path,
-        _metadata: &std::collections::HashMap<String, String>,
+        metadata: &std::collections::HashMap<String, String>,
     ) -> Result<()> {
-        // Default implementation
+        if metadata.contains_key("sha256")
+            || metadata.contains_key("checksum_url")
+            || metadata.contains_key("index_url")
+        {
+            anyhow::bail!("This installer does not support fixed artifact integrity verification");
+        }
         self.download_and_extract(url, dest).await?;
         Ok(())
     }

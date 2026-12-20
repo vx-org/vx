@@ -570,3 +570,56 @@ fn serve_json_once(body: String) -> (String, thread::JoinHandle<()>) {
     });
     (format!("http://{address}/index.json"), handle)
 }
+
+#[tokio::test]
+async fn test_download_descriptor_for_runtime_preserves_integrity_urls() {
+    let provider = StarlarkProvider::from_content("rust-rez-test", PROVIDER_SOURCE)
+        .await
+        .expect("provider loads");
+    let platform = windows_x64();
+    let descriptor = provider
+        .download_descriptor_for_runtime("1.95.0", Some("rust"), Some(&platform))
+        .await
+        .expect("descriptor resolves")
+        .expect("descriptor exists");
+    assert!(descriptor.url.ends_with(".rez.tar.zst"));
+    assert_eq!(
+        descriptor.checksum_url.as_deref(),
+        Some(format!("{}.sha256", descriptor.url).as_str())
+    );
+    assert!(
+        descriptor
+            .index_url
+            .as_deref()
+            .is_some_and(|url| url.ends_with("/index.json"))
+    );
+}
+
+#[tokio::test]
+async fn test_download_descriptor_for_runtime_recovers_version_date_on_cold_cache() {
+    let source = r#"
+name = "date-probe"
+description = "version_date recovery test"
+def fetch_versions(_ctx):
+    return [{"version": "1.0.0", "date": "20240107"}]
+def download_url(ctx, version):
+    if not ctx.version_date:
+        return None
+    return "https://example.invalid/{}/{}.tar.gz".format(ctx.version_date, version)
+"#;
+    let provider = StarlarkProvider::from_content("date-probe", source)
+        .await
+        .expect("provider loads");
+    let platform = PlatformInfo::current();
+    let descriptor = provider
+        .download_descriptor_for_runtime("1.0.0", Some("date-probe"), Some(&platform))
+        .await
+        .expect("descriptor resolves")
+        .expect("version_date recovered from fetch_versions");
+    assert_eq!(
+        descriptor.url,
+        "https://example.invalid/20240107/1.0.0.tar.gz"
+    );
+    assert!(descriptor.checksum_url.is_none());
+    assert!(descriptor.index_url.is_none());
+}

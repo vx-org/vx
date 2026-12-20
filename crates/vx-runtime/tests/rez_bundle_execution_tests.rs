@@ -168,7 +168,11 @@ fn missing_required_bundle_payload_skips_activation_and_uses_the_portable_runtim
                         host_architecture(),
                         "vx-rez-runtime-test-tool",
                     )
-                    .with_required_package_path("tool/1.0.0/package.py"),
+                    .with_required_package_path("tool/1.0.0/package.py")
+                    .with_integrity_urls(
+                        Some("https://assets.example.test/tool.sha256".to_string()),
+                        Some("https://assets.example.test/index.json".to_string()),
+                    ),
                 ))
             })
         });
@@ -186,6 +190,81 @@ fn missing_required_bundle_payload_skips_activation_and_uses_the_portable_runtim
     assert!(!prepared.proxy_ready);
     assert!(prepared.executable_override.is_none());
     assert!(prepared.env_vars.is_empty());
+}
+
+#[test]
+fn test_rez_activation_gates_on_verified_rez_receipt() {
+    let fixture = BundleFixture::new();
+    let package_root = fixture.write_package(
+        "tool",
+        "1.0.0",
+        "def commands():\n    env.PATH.prepend(\"{root}/bin\")\n",
+    );
+    fixture.write_host_packages();
+    let executable = write_test_executable(&package_root.join("bin"));
+    let repository = fixture.repository().to_path_buf();
+
+    let runtime = ManifestDrivenRuntime::new("tool", "test", ProviderSource::BuiltIn)
+        .with_store_name("tool-rez")
+        .with_rez_bundle(move |_version| {
+            let repository = repository.clone();
+            Box::pin(async move {
+                Ok(Some(
+                    RezBundleRequest::new(
+                        repository,
+                        ["tool-1.0.0"],
+                        host_platform(),
+                        host_architecture(),
+                        "vx-rez-runtime-test-tool",
+                    )
+                    .with_integrity_urls(
+                        Some("https://assets.example.test/tool.sha256".to_string()),
+                        Some("https://assets.example.test/index.json".to_string()),
+                    ),
+                ))
+            })
+        });
+    let context = ExecutionContext {
+        working_dir: None,
+        env: HashMap::new(),
+        capture_output: false,
+        timeout: None,
+        executor: Arc::new(RealCommandExecutor),
+    };
+
+    // Missing receipt must block activation.
+    assert!(tokio_test::block_on(runtime.prepare_execution("1.0.0", &context)).is_err());
+
+    // Tampered receipt must block activation.
+    let receipt_path = fixture
+        .repository()
+        .join(vx_runtime::manifest_runtime::integrity::REZ_ARTIFACT_RECEIPT_FILE);
+    fs::write(
+        &receipt_path,
+        r#"{"schema_version":1,"sha256":"0000000000000000000000000000000000000000000000000000000000000000","checksum_url":"https://assets.example.test/wrong.sha256","index_url":"https://assets.example.test/index.json"}"#,
+    )
+    .unwrap();
+    assert!(tokio_test::block_on(runtime.prepare_execution("1.0.0", &context)).is_err());
+
+    // Valid receipt unlocks activation.
+    fs::write(
+        &receipt_path,
+        serde_json::json!({
+            "schema_version": 1,
+            "sha256": "a".repeat(64),
+            "checksum_url": "https://assets.example.test/tool.sha256",
+            "index_url": "https://assets.example.test/index.json"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let prepared = tokio_test::block_on(runtime.prepare_execution("1.0.0", &context))
+        .expect("verified Rez receipt allows activation");
+    assert!(prepared.proxy_ready);
+    assert_same_path(
+        prepared.executable_override.as_deref().unwrap(),
+        &executable,
+    );
 }
 
 #[cfg(windows)]

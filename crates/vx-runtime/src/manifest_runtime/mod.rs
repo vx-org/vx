@@ -15,6 +15,7 @@
 
 pub mod detection;
 pub mod install;
+pub mod integrity;
 pub mod shell;
 pub mod types;
 
@@ -94,6 +95,24 @@ pub fn find_first_glob_match(patterns: &[String]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub(crate) fn rez_receipt_matches(
+    install_path: &Path,
+    checksum_url: Option<&str>,
+    index_url: Option<&str>,
+    ctx: &RuntimeContext,
+) -> bool {
+    if checksum_url.is_none() && index_url.is_none() {
+        return true;
+    }
+    let Ok(receipt) = ctx
+        .fs
+        .read_to_string(&install_path.join(integrity::REZ_ARTIFACT_RECEIPT_FILE))
+    else {
+        return false;
+    };
+    integrity::receipt_matches_contract(&receipt, None, checksum_url, index_url)
 }
 
 #[cfg(windows)]
@@ -280,6 +299,24 @@ pub type DownloadUrlFn = Arc<
         + Sync,
 >;
 
+/// Complete provider download information, including integrity metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DownloadDescriptor {
+    pub url: String,
+    pub checksum_url: Option<String>,
+    pub index_url: Option<String>,
+}
+
+pub type DownloadDescriptorFn = Arc<
+    dyn Fn(
+            String,
+            crate::platform::Platform,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<DownloadDescriptor>>> + Send>,
+        > + Send
+        + Sync,
+>;
+
 /// Type alias for an async `install_layout` function injected from Starlark providers.
 ///
 /// Returns a serialized JSON value describing the install layout, or `None`.
@@ -371,6 +408,9 @@ pub struct RezBundleRequest {
     /// published Rez bundle use this to keep ordinary portable installs from
     /// being blocked by a Rez solve against a directory that has no packages.
     pub required_package_path: Option<PathBuf>,
+    /// Integrity metadata that must match the completed install receipt before activation.
+    pub checksum_url: Option<String>,
+    pub index_url: Option<String>,
 }
 
 impl RezBundleRequest {
@@ -401,6 +441,8 @@ impl RezBundleRequest {
             architecture: architecture.into(),
             program: program.into(),
             required_package_path: None,
+            checksum_url: None,
+            index_url: None,
         }
     }
 
@@ -408,6 +450,16 @@ impl RezBundleRequest {
     /// before this bundle is activated.
     pub fn with_required_package_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.required_package_path = Some(path.into());
+        self
+    }
+
+    pub fn with_integrity_urls(
+        mut self,
+        checksum_url: Option<String>,
+        index_url: Option<String>,
+    ) -> Self {
+        self.checksum_url = checksum_url;
+        self.index_url = index_url;
         self
     }
 }
@@ -499,6 +551,8 @@ pub struct ManifestDrivenRuntime {
     pub fetch_versions_fn: Option<FetchVersionsFn>,
     /// Optional Starlark-driven `download_url` implementation.
     pub download_url_fn: Option<DownloadUrlFn>,
+    /// Optional provider download descriptor, preserving checksum metadata.
+    pub download_descriptor_fn: Option<DownloadDescriptorFn>,
     /// Optional Starlark-driven `install_layout` implementation.
     pub install_layout_fn: Option<InstallLayoutFn>,
     /// Optional Starlark-driven `deps(version)` implementation.
@@ -581,6 +635,7 @@ impl ManifestDrivenRuntime {
             mirrors: Vec::new(),
             fetch_versions_fn: None,
             download_url_fn: None,
+            download_descriptor_fn: None,
             install_layout_fn: None,
             deps_fn: None,
             version_info_fn: None,
@@ -814,6 +869,28 @@ impl ManifestDrivenRuntime {
         self
     }
 
+    pub fn with_download_descriptor_fn(mut self, f: DownloadDescriptorFn) -> Self {
+        self.download_descriptor_fn = Some(f);
+        self
+    }
+
+    pub(crate) async fn download_descriptor(
+        &self,
+        version: &str,
+        platform: &Platform,
+    ) -> Result<Option<DownloadDescriptor>> {
+        if let Some(f) = &self.download_descriptor_fn {
+            return f(version.to_string(), platform.clone()).await;
+        }
+        Ok(self
+            .download_url(version, platform)
+            .await?
+            .map(|url| DownloadDescriptor {
+                url,
+                ..Default::default()
+            }))
+    }
+
     /// Inject a Starlark-driven `deps(version)` implementation.
     pub fn with_deps_fn<F>(mut self, f: F) -> Self
     where
@@ -985,21 +1062,73 @@ impl ManifestDrivenRuntime {
         };
         let Ok(receipt) = ctx
             .fs
-            .read_to_string(&install_dir.join(".vx-artifact.json"))
+            .read_to_string(&install_dir.join(integrity::ARTIFACT_RECEIPT_FILE))
         else {
             return false;
         };
-        let Ok(receipt) = serde_json::from_str::<serde_json::Value>(&receipt) else {
-            return false;
-        };
-        receipt
-            .get("schema_version")
-            .and_then(|value| value.as_u64())
-            == Some(1)
-            && receipt
-                .get("sha256")
-                .and_then(|value| value.as_str())
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(digest))
+        integrity::receipt_matches_contract(&receipt, Some(digest), None, None)
+    }
+
+    pub(crate) async fn rez_integrity_is_valid(
+        &self,
+        version: &str,
+        install_dir: &std::path::Path,
+        ctx: &RuntimeContext,
+    ) -> bool {
+        if let Some(ref rez_bundle_fn) = self.rez_bundle_fn {
+            return match rez_bundle_fn(version.to_string()).await {
+                Ok(Some(request)) => {
+                    if request.checksum_url.is_none() && request.index_url.is_none() {
+                        return true;
+                    }
+                    if let Some(ref required) = request.required_package_path
+                        && !install_dir.join(required).is_file()
+                    {
+                        return true;
+                    }
+                    rez_receipt_matches(
+                        install_dir,
+                        request.checksum_url.as_deref(),
+                        request.index_url.as_deref(),
+                        ctx,
+                    )
+                }
+                Ok(None) => true,
+                Err(error) => {
+                    debug!(
+                        runtime = %self.name,
+                        version,
+                        %error,
+                        "failed to evaluate Rez bundle integrity contract"
+                    );
+                    false
+                }
+            };
+        }
+
+        if self.download_descriptor_fn.is_some() {
+            let platform = Platform::current();
+            return match self.download_descriptor(version, &platform).await {
+                Ok(Some(descriptor)) => rez_receipt_matches(
+                    install_dir,
+                    descriptor.checksum_url.as_deref(),
+                    descriptor.index_url.as_deref(),
+                    ctx,
+                ),
+                Ok(None) => true,
+                Err(error) => {
+                    debug!(
+                        runtime = %self.name,
+                        version,
+                        %error,
+                        "failed to evaluate download descriptor integrity contract"
+                    );
+                    false
+                }
+            };
+        }
+
+        true
     }
 
     pub(crate) fn layout_files_exist(
@@ -1042,6 +1171,10 @@ impl ManifestDrivenRuntime {
                 return false;
             }
         };
+
+        if !self.rez_integrity_is_valid(version, install_dir, ctx).await {
+            return false;
+        }
 
         let Some(layout_fn) = &self.install_layout_fn else {
             return true;
@@ -1304,6 +1437,26 @@ impl Runtime for ManifestDrivenRuntime {
                         required.display()
                     );
                     return Ok(crate::ExecutionPrep::default());
+                }
+
+                if request.checksum_url.is_some() || request.index_url.is_some() {
+                    let receipt_path = repository.join(integrity::REZ_ARTIFACT_RECEIPT_FILE);
+                    let receipt = std::fs::read_to_string(&receipt_path).map_err(|error| {
+                        anyhow::anyhow!(
+                            "verified artifact receipt is required before Rez activation at {}: {error}",
+                            receipt_path.display()
+                        )
+                    })?;
+                    if !integrity::receipt_matches_contract(
+                        &receipt,
+                        None,
+                        request.checksum_url.as_deref(),
+                        request.index_url.as_deref(),
+                    ) {
+                        return Err(anyhow::anyhow!(
+                            "verified artifact receipt does not match the Rez asset integrity contract"
+                        ));
+                    }
                 }
 
                 let resolve_request = vx_rez_adapter::ResolveRequest::new(
@@ -1673,6 +1826,13 @@ impl Runtime for ManifestDrivenRuntime {
             platform_dir
         };
         if !ctx.fs.exists(&install_path) {
+            return Ok(None);
+        }
+
+        if !self
+            .rez_integrity_is_valid(version, &install_path, ctx)
+            .await
+        {
             return Ok(None);
         }
 

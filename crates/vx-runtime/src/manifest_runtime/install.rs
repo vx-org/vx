@@ -15,9 +15,11 @@ use tracing::{debug, info, warn};
 use vx_system_pm::{PackageInstallSpec, PackageManagerRegistry};
 
 use crate::runtime::install_impl::InstallLock;
-use crate::{InstallResult, Runtime, RuntimeContext, platform::Platform};
+use crate::{InstallResult, RuntimeContext, platform::Platform};
 
 use super::ManifestDrivenRuntime;
+use super::integrity;
+use super::rez_receipt_matches;
 use super::types::InstallStrategy;
 
 /// Marker written only after every install step succeeded (download, Rez
@@ -84,7 +86,13 @@ impl ManifestDrivenRuntime {
                 }
 
                 let source = self
-                    .download_layout_sources(&url, &install_path, Some(layout), ctx)
+                    .download_layout_sources(
+                        &url,
+                        &install_path,
+                        Some(layout),
+                        &HashMap::new(),
+                        ctx,
+                    )
                     .await?;
                 self.write_artifact_receipt(&install_path, Some(layout), &source, ctx)?;
 
@@ -98,11 +106,11 @@ impl ManifestDrivenRuntime {
         }
 
         // Try direct download URL
-        if let Some(url) = self.download_url(version, &platform).await? {
+        if let Some(descriptor) = self.download_descriptor(version, &platform).await? {
             return self
                 .install_via_direct_download(
                     version,
-                    &url,
+                    &descriptor,
                     &install_path,
                     layout_hint.as_ref(),
                     ctx,
@@ -119,12 +127,15 @@ impl ManifestDrivenRuntime {
     async fn install_via_direct_download(
         &self,
         version: &str,
-        url: &str,
+        descriptor: &super::DownloadDescriptor,
         install_path: &std::path::Path,
         layout_hint: Option<&serde_json::Value>,
         ctx: &RuntimeContext,
     ) -> Result<InstallResult> {
-        info!("Installing {} via direct download from {}", self.name, url);
+        info!(
+            "Installing {} via direct download from {}",
+            self.name, descriptor.url
+        );
 
         // A published Rez bundle and a portable build can share one store
         // directory. Build the complete install in a staging directory and
@@ -184,6 +195,12 @@ impl ManifestDrivenRuntime {
         if ctx.fs.exists(install_path)
             && layout_hint
                 .is_none_or(|layout| self.layout_executable_exists(install_path, layout, ctx))
+            && rez_receipt_matches(
+                install_path,
+                descriptor.checksum_url.as_deref(),
+                descriptor.index_url.as_deref(),
+                ctx,
+            )
         {
             let exe_path = if let Some(layout) = layout_hint {
                 self.resolve_exe_path_from_layout(install_path, layout)
@@ -203,8 +220,65 @@ impl ManifestDrivenRuntime {
         let rez_paths = rez_payload_paths(install_path, ctx)?;
 
         ctx.fs.create_dir_all(&staging_root)?;
+        let mut extra_metadata = HashMap::new();
+        let layout_sha256 = layout_hint
+            .and_then(|layout| layout.get("sha256"))
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("sha256 must be a string"))
+            })
+            .transpose()?;
+        let rez_integrity = if descriptor.checksum_url.is_some() || descriptor.index_url.is_some() {
+            let checksum_digest = if let Some(checksum_url) = &descriptor.checksum_url {
+                let checksum_text = ctx.http.get(checksum_url).await.with_context(|| {
+                    format!("failed to fetch checksum metadata from {checksum_url}")
+                })?;
+                Some(integrity::parse_checksum_text(
+                    &checksum_text,
+                    &descriptor.url,
+                )?)
+            } else {
+                None
+            };
+            let index_digest = if let Some(index_url) = &descriptor.index_url {
+                let index_value =
+                    ctx.http.get_json_value(index_url).await.with_context(|| {
+                        format!("failed to fetch artifact index from {index_url}")
+                    })?;
+                Some(integrity::find_index_digest(&index_value, &descriptor.url)?)
+            } else {
+                None
+            };
+            let resolved_digest = integrity::merge_expected_sha256(
+                layout_sha256,
+                checksum_digest.as_deref(),
+                index_digest.as_deref(),
+                &descriptor.url,
+            )?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Rez integrity metadata did not resolve a SHA-256 digest for {}",
+                    descriptor.url
+                )
+            })?;
+            extra_metadata.insert("sha256".to_string(), resolved_digest.clone());
+            Some((
+                resolved_digest,
+                descriptor.checksum_url.as_deref(),
+                descriptor.index_url.as_deref(),
+            ))
+        } else {
+            None
+        };
         let download_result = self
-            .download_layout_sources(url, &staging_root, layout_hint, ctx)
+            .download_layout_sources(
+                &descriptor.url,
+                &staging_root,
+                layout_hint,
+                &extra_metadata,
+                ctx,
+            )
             .await;
         let source = match download_result {
             Ok(source) => source,
@@ -229,6 +303,16 @@ impl ManifestDrivenRuntime {
                 })?;
             }
             self.write_artifact_receipt(&staging_root, layout_hint, &source, ctx)?;
+            if let Some((ref digest, checksum_url, index_url)) = rez_integrity {
+                write_rez_artifact_receipt(
+                    &staging_root,
+                    digest,
+                    &source,
+                    checksum_url,
+                    index_url,
+                    ctx,
+                )?;
+            }
             // The marker is written last, after every step succeeded. Only a
             // tree with this marker is eligible for staging recovery.
             ctx.fs
@@ -298,9 +382,23 @@ impl ManifestDrivenRuntime {
         origin: &str,
         install_path: &std::path::Path,
         layout: Option<&serde_json::Value>,
+        extra_metadata: &HashMap<String, String>,
         ctx: &RuntimeContext,
     ) -> Result<String> {
-        let metadata = build_layout_meta(layout)?;
+        let mut metadata = build_layout_meta(layout)?;
+        if let Some(merged_sha256) = integrity::merge_expected_sha256(
+            metadata.get("sha256").map(String::as_str),
+            extra_metadata.get("sha256").map(String::as_str),
+            None,
+            origin,
+        )? {
+            metadata.insert("sha256".to_string(), merged_sha256);
+        }
+        for (key, value) in extra_metadata {
+            if key != "sha256" {
+                metadata.insert(key.clone(), value.clone());
+            }
+        }
         let mut sources = Vec::new();
         if let Some(mirrors) = layout.and_then(|value| value.get("mirror_urls")) {
             let mirrors = mirrors
@@ -328,11 +426,13 @@ impl ManifestDrivenRuntime {
                 .download_with_layout(&source, install_path, &metadata)
                 .await
                 .and_then(|()| {
-                    if metadata.contains_key("sha256") {
-                        let layout = layout.expect("a digest originates in a layout");
-                        if !self.layout_files_exist(install_path, layout, ctx) {
-                            anyhow::bail!("Verified artifact is missing its executable or required build files");
-                        }
+                    if metadata.contains_key("sha256")
+                        && let Some(layout) = layout
+                        && !self.layout_files_exist(install_path, layout, ctx)
+                    {
+                        anyhow::bail!(
+                            "Verified artifact is missing its executable or required build files"
+                        );
                     }
                     Ok(())
                 });
@@ -366,7 +466,7 @@ impl ManifestDrivenRuntime {
             anyhow::bail!("sha256 must be a string");
         };
         ctx.fs.write(
-            &install_path.join(".vx-artifact.json"),
+            &install_path.join(integrity::ARTIFACT_RECEIPT_FILE),
             &serde_json::json!({
                 "schema_version": 1,
                 "sha256": digest,
@@ -536,6 +636,27 @@ fn build_layout_meta(layout: Option<&serde_json::Value>) -> Result<HashMap<Strin
     Ok(meta)
 }
 
+fn write_rez_artifact_receipt(
+    install_path: &Path,
+    digest: &str,
+    source: &str,
+    checksum_url: Option<&str>,
+    index_url: Option<&str>,
+    ctx: &crate::RuntimeContext,
+) -> Result<()> {
+    ctx.fs.write(
+        &install_path.join(integrity::REZ_ARTIFACT_RECEIPT_FILE),
+        &serde_json::json!({
+            "schema_version": 1,
+            "sha256": digest,
+            "source": source,
+            "checksum_url": checksum_url,
+            "index_url": index_url,
+        })
+        .to_string(),
+    )
+}
+
 /// Detect Rez-only paths in an existing install that must be carried into a
 /// portable reinstall. Any directory read failure is returned as an error: an
 /// unreadable directory must never be mistaken for "no Rez package", because
@@ -566,6 +687,10 @@ fn rez_payload_paths(install_path: &Path, ctx: &crate::RuntimeContext) -> Result
         if has_direct_package || has_versioned_package {
             paths.push(name.to_string());
         }
+    }
+    let rez_receipt = install_path.join(integrity::REZ_ARTIFACT_RECEIPT_FILE);
+    if ctx.fs.is_file(&rez_receipt) {
+        paths.push(integrity::REZ_ARTIFACT_RECEIPT_FILE.to_string());
     }
     Ok(paths)
 }
