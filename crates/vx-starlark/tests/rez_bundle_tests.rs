@@ -623,3 +623,76 @@ def download_url(ctx, version):
     assert!(descriptor.checksum_url.is_none());
     assert!(descriptor.index_url.is_none());
 }
+
+#[tokio::test]
+async fn test_offline_rez_descriptor_skips_fetch_versions_and_non_rez_descriptors() {
+    let platform = PlatformInfo::current();
+
+    // rez_bundle_asset resolves offline with integrity URLs even without rez_bundle().
+    let rez_provider = StarlarkProvider::from_content("rust-rez-test", PROVIDER_SOURCE)
+        .await
+        .expect("provider loads");
+    let rez_descriptor = rez_provider
+        .offline_rez_descriptor_for_runtime("1.95.0", Some("rust"), Some(&windows_x64()))
+        .await
+        .expect("offline rez lookup succeeds")
+        .expect("rez_bundle_asset descriptor returned");
+    assert!(rez_descriptor.checksum_url.is_some());
+    assert!(rez_descriptor.index_url.is_some());
+
+    // Plain URL providers that depend on fetch_versions()/version_date stay offline and return None.
+    let date_source = r#"
+name = "offline-date-probe"
+description = "Must not call fetch_versions during offline Rez integrity check"
+def fetch_versions(_ctx):
+    return {
+        "__type": "fetch_json_versions",
+        "url": "http://127.0.0.1:1/must-not-be-called",
+    }
+def download_url(ctx, version):
+    if not ctx.version_date:
+        return None
+    return "https://example.invalid/{}/{}.tar.gz".format(ctx.version_date, version)
+"#;
+    let date_provider = StarlarkProvider::from_content("offline-date-probe", date_source)
+        .await
+        .expect("provider loads");
+    assert!(
+        date_provider
+            .offline_rez_descriptor_for_runtime(
+                "1.0.0",
+                Some("offline-date-probe"),
+                Some(&platform)
+            )
+            .await
+            .expect("offline check must not fail on unreachable fetch_versions")
+            .is_none()
+    );
+
+    // github_smart_detect descriptors must not trigger network calls offline.
+    let smart_source = r#"
+name = "offline-smart-probe"
+description = "Must not resolve github_smart_detect offline"
+def download_url(_ctx, _version):
+    return {
+        "__type": "github_smart_detect",
+        "owner": "example",
+        "repo": "tool",
+        "tag": "v1.0.0",
+    }
+"#;
+    let smart_provider = StarlarkProvider::from_content("offline-smart-probe", smart_source)
+        .await
+        .expect("provider loads");
+    assert!(
+        smart_provider
+            .offline_rez_descriptor_for_runtime(
+                "1.0.0",
+                Some("offline-smart-probe"),
+                Some(&platform)
+            )
+            .await
+            .expect("offline check must not hit network for smart detect")
+            .is_none()
+    );
+}

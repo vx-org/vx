@@ -98,6 +98,28 @@ pub fn make_download_descriptor_fn(
     })
 }
 
+pub fn make_offline_rez_descriptor_fn(
+    name: impl Into<String>,
+    content: impl Into<String>,
+) -> vx_runtime::manifest_runtime::DownloadDescriptorFn {
+    let name: Arc<str> = Arc::from(name.into());
+    let content: Arc<str> = Arc::from(content.into());
+    Arc::new(move |version, platform| {
+        let name = Arc::clone(&name);
+        let content = Arc::clone(&content);
+        Box::pin(async move {
+            let provider = StarlarkProvider::from_content(&*name, &*content)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?;
+            let platform_info = crate::context::PlatformInfo::from_runtime_platform(&platform);
+            provider
+                .offline_rez_descriptor_for_runtime(&version, None, Some(&platform_info))
+                .await
+                .map_err(|e| anyhow::anyhow!("{} offline Rez descriptor failed: {e}", name))
+        })
+    })
+}
+
 /// Create an `InstallLayoutFn` closure backed by an embedded `provider.star`.
 pub fn make_install_layout_fn(
     name: impl Into<String>,
@@ -250,6 +272,37 @@ pub(super) fn make_download_descriptor_fn_owned(
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("{} download descriptor failed: {e}", provider_name))
+        })
+    })
+}
+
+pub(super) fn make_offline_rez_descriptor_fn_owned(
+    provider_name: Arc<str>,
+    content: Arc<str>,
+    runtime_name: String,
+) -> vx_runtime::manifest_runtime::DownloadDescriptorFn {
+    let runtime_name: Arc<str> = Arc::from(runtime_name);
+    Arc::new(move |version, platform| {
+        let provider_name = Arc::clone(&provider_name);
+        let content = Arc::clone(&content);
+        let runtime_name = Arc::clone(&runtime_name);
+        Box::pin(async move {
+            let provider = StarlarkProvider::from_content(&*provider_name, &*content)
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("Failed to load {} provider.star: {e}", provider_name)
+                })?;
+            let platform_info = crate::context::PlatformInfo::from_runtime_platform(&platform);
+            provider
+                .offline_rez_descriptor_for_runtime(
+                    &version,
+                    Some(&runtime_name),
+                    Some(&platform_info),
+                )
+                .await
+                .map_err(|e| {
+                    anyhow::anyhow!("{} offline Rez descriptor failed: {e}", provider_name)
+                })
         })
     })
 }

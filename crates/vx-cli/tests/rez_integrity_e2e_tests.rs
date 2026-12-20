@@ -398,3 +398,170 @@ async fn test_rez_asset_e2e_rejects_digest_mismatch_without_polluting_cache_or_s
         );
     }
 }
+
+#[tokio::test]
+async fn test_rez_asset_e2e_reinstall_restores_tampered_payload_after_receipt_loss() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_dir = temp.path().join("cache");
+    let ctx = make_context(temp.path(), &cache_dir);
+    let install_dir = ctx.paths.version_store_dir(TOOL, VERSION);
+    let package_py = install_dir.join(TOOL).join(VERSION).join("package.py");
+    let exe_path = install_dir
+        .join(TOOL)
+        .join(VERSION)
+        .join("bin")
+        .join(exe_name());
+    let receipt_path = install_dir.join(".vx-rez-artifact.json");
+
+    let archive = build_rez_bundle_zip();
+    let digest = sha256_hex(&archive);
+    let _server = LocalAssetServer::start(archive, digest.clone(), digest.clone());
+    let script = starlark_provider_script(&_server.base_url, &install_dir);
+    let runtime = build_runtimes(TOOL, script, None::<String>)
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let initial = runtime.install(VERSION, &ctx).await.unwrap();
+    assert!(initial.success);
+    let authentic_package_py = std::fs::read_to_string(&package_py).unwrap();
+    let authentic_exe = std::fs::read(&exe_path).unwrap();
+
+    for scenario in ["corrupted_receipt", "missing_receipt"] {
+        std::fs::write(
+            &package_py,
+            "name = \"reztool\"\nversion = \"1.0.0\"\ntampered = True\n",
+        )
+        .unwrap();
+        std::fs::write(&exe_path, b"tampered payload").unwrap();
+        match scenario {
+            "corrupted_receipt" => {
+                std::fs::write(&receipt_path, r#"{"schema_version":1,"sha256":"bad"}"#).unwrap();
+            }
+            "missing_receipt" => {
+                std::fs::remove_file(&receipt_path).unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(!runtime.is_installed(VERSION, &ctx).await.unwrap());
+        let reinstalled = runtime.install(VERSION, &ctx).await.unwrap();
+        assert!(reinstalled.success, "{scenario} must trigger reinstall");
+        assert!(
+            !reinstalled.already_installed,
+            "{scenario} must not reuse tampered install"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&package_py).unwrap(),
+            authentic_package_py,
+            "{scenario} must replace tampered package.py with verified archive"
+        );
+        assert_eq!(
+            std::fs::read(&exe_path).unwrap(),
+            authentic_exe,
+            "{scenario} must replace tampered executable with verified archive"
+        );
+        let receipt_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&receipt_path).unwrap()).unwrap();
+        assert_eq!(receipt_json["sha256"].as_str(), Some(digest.as_str()));
+        assert!(runtime.is_installed(VERSION, &ctx).await.unwrap());
+        let prepared = runtime
+            .prepare_execution(VERSION, &exec_context())
+            .await
+            .expect("reinstalled verified bundle must activate");
+        assert_eq!(
+            prepared.env_vars.get("VX_E2E_REZ").map(String::as_str),
+            Some("verified")
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_rez_asset_e2e_enforces_receipt_gate_without_rez_bundle_hook() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache_dir = temp.path().join("cache");
+    let ctx = make_context(temp.path(), &cache_dir);
+    let install_dir = ctx.paths.version_store_dir(TOOL, VERSION);
+    let asset_name = format!("{TOOL}-{VERSION}.zip");
+    let exe = format!("{TOOL}/{VERSION}/bin/{}", exe_name());
+
+    let archive = build_rez_bundle_zip();
+    let digest = sha256_hex(&archive);
+    let mut server = LocalAssetServer::start(archive, digest.clone(), digest);
+    // Provider returns rez_bundle_asset from download_url() without exporting rez_bundle().
+    let script = format!(
+        r#"
+name = "{TOOL}"
+description = "Rez integrity provider without rez_bundle hook"
+ecosystem = "devtools"
+
+def download_url(_ctx, version):
+    url = "{base_url}/{asset_name}"
+    return {{
+        "__type": "rez_bundle_asset",
+        "supported": True,
+        "tool": "{TOOL}",
+        "version": version,
+        "rez_platform": "{rez_platform}",
+        "architecture": "{rez_arch}",
+        "url": url,
+        "checksum_url": url + ".sha256",
+        "index_url": "{base_url}/index.json",
+        "bundle_schema_version": 1,
+    }}
+
+def install_layout(_ctx, version):
+    return {{
+        "type": "archive",
+        "executable_paths": ["{exe}"],
+        "required_paths": [
+            "{TOOL}/{{}}/package.py".format(version),
+            "platform/{rez_platform}/package.py",
+            "arch/{rez_arch}/package.py",
+        ],
+    }}
+"#,
+        base_url = server.base_url,
+        rez_platform = host_platform(),
+        rez_arch = host_architecture(),
+    );
+    let runtime = build_runtimes(TOOL, script, None::<String>)
+        .into_iter()
+        .next()
+        .unwrap();
+
+    let result = runtime.install(VERSION, &ctx).await.unwrap();
+    assert!(result.success);
+    server.stop();
+
+    let receipt_path = install_dir.join(".vx-rez-artifact.json");
+    assert!(receipt_path.is_file());
+    assert!(runtime.is_installed(VERSION, &ctx).await.unwrap());
+    assert!(
+        runtime
+            .get_executable_path_for_version(VERSION, &ctx)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    std::fs::write(&receipt_path, r#"{"schema_version":1,"sha256":"tampered"}"#).unwrap();
+    assert!(!runtime.is_installed(VERSION, &ctx).await.unwrap());
+    assert!(
+        runtime
+            .get_executable_path_for_version(VERSION, &ctx)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    std::fs::remove_file(&receipt_path).unwrap();
+    assert!(!runtime.is_installed(VERSION, &ctx).await.unwrap());
+    assert!(
+        runtime
+            .get_executable_path_for_version(VERSION, &ctx)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

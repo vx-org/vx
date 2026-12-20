@@ -214,10 +214,20 @@ impl ManifestDrivenRuntime {
             ));
         }
 
-        // A directory read failure must abort the reinstall. Treating it as
-        // "no Rez package" would let a later deletion discard the only copy of
-        // an existing Rez repository.
-        let rez_paths = rez_payload_paths(install_path, ctx)?;
+        // Only preserve existing Rez payloads during non-Rez portable
+        // reinstalls in a shared store directory. Reinstalling a Rez asset
+        // itself must replace the directory with the freshly verified archive
+        // instead of copying stale or tampered packages back over it and
+        // stamping them with a new valid receipt.
+        let is_rez_asset = descriptor.checksum_url.is_some() || descriptor.index_url.is_some();
+        let rez_paths = if is_rez_asset {
+            Vec::new()
+        } else {
+            // A directory read failure must abort the reinstall. Treating it as
+            // "no Rez package" would let a later deletion discard the only copy
+            // of an existing Rez repository.
+            rez_payload_paths(install_path, ctx)?
+        };
 
         ctx.fs.create_dir_all(&staging_root)?;
         let mut extra_metadata = HashMap::new();

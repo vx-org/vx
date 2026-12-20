@@ -83,8 +83,19 @@ impl Installer for StubInstaller {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.write_exe {
             std::fs::create_dir_all(dest.join("bin"))?;
-            std::fs::write(dest.join(exe_name()), b"bin")?;
-            std::fs::write(dest.join("bin").join(exe_name()), b"bin")?;
+            let root_exe = dest.join(exe_name());
+            let bin_exe = dest.join("bin").join(exe_name());
+            std::fs::write(&root_exe, b"bin")?;
+            std::fs::write(&bin_exe, b"bin")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for path in [&root_exe, &bin_exe] {
+                    let mut perms = std::fs::metadata(path)?.permissions();
+                    perms.set_mode(0o755);
+                    std::fs::set_permissions(path, perms)?;
+                }
+            }
         }
         Ok(())
     }

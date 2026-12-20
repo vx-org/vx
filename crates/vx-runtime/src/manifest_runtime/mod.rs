@@ -553,6 +553,9 @@ pub struct ManifestDrivenRuntime {
     pub download_url_fn: Option<DownloadUrlFn>,
     /// Optional provider download descriptor, preserving checksum metadata.
     pub download_descriptor_fn: Option<DownloadDescriptorFn>,
+    /// Optional offline-only Rez descriptor check for providers whose
+    /// `rez_bundle()` hook is omitted or returns `None`.
+    pub rez_integrity_descriptor_fn: Option<DownloadDescriptorFn>,
     /// Optional Starlark-driven `install_layout` implementation.
     pub install_layout_fn: Option<InstallLayoutFn>,
     /// Optional Starlark-driven `deps(version)` implementation.
@@ -636,6 +639,7 @@ impl ManifestDrivenRuntime {
             fetch_versions_fn: None,
             download_url_fn: None,
             download_descriptor_fn: None,
+            rez_integrity_descriptor_fn: None,
             install_layout_fn: None,
             deps_fn: None,
             version_info_fn: None,
@@ -874,6 +878,11 @@ impl ManifestDrivenRuntime {
         self
     }
 
+    pub fn with_rez_integrity_descriptor_fn(mut self, f: DownloadDescriptorFn) -> Self {
+        self.rez_integrity_descriptor_fn = Some(f);
+        self
+    }
+
     pub(crate) async fn download_descriptor(
         &self,
         version: &str,
@@ -1076,7 +1085,7 @@ impl ManifestDrivenRuntime {
         ctx: &RuntimeContext,
     ) -> bool {
         if let Some(ref rez_bundle_fn) = self.rez_bundle_fn {
-            return match rez_bundle_fn(version.to_string()).await {
+            match rez_bundle_fn(version.to_string()).await {
                 Ok(Some(request)) => {
                     if request.checksum_url.is_none() && request.index_url.is_none() {
                         return true;
@@ -1086,14 +1095,14 @@ impl ManifestDrivenRuntime {
                     {
                         return true;
                     }
-                    rez_receipt_matches(
+                    return rez_receipt_matches(
                         install_dir,
                         request.checksum_url.as_deref(),
                         request.index_url.as_deref(),
                         ctx,
-                    )
+                    );
                 }
-                Ok(None) => true,
+                Ok(None) => {}
                 Err(error) => {
                     debug!(
                         runtime = %self.name,
@@ -1101,12 +1110,34 @@ impl ManifestDrivenRuntime {
                         %error,
                         "failed to evaluate Rez bundle integrity contract"
                     );
+                    return false;
+                }
+            }
+        }
+
+        if let Some(ref rez_descriptor_fn) = self.rez_integrity_descriptor_fn {
+            let platform = Platform::current();
+            return match rez_descriptor_fn(version.to_string(), platform).await {
+                Ok(Some(descriptor)) => rez_receipt_matches(
+                    install_dir,
+                    descriptor.checksum_url.as_deref(),
+                    descriptor.index_url.as_deref(),
+                    ctx,
+                ),
+                Ok(None) => true,
+                Err(error) => {
+                    debug!(
+                        runtime = %self.name,
+                        version,
+                        %error,
+                        "failed to evaluate offline Rez descriptor integrity contract"
+                    );
                     false
                 }
             };
         }
 
-        if self.download_descriptor_fn.is_some() {
+        if self.rez_bundle_fn.is_none() && self.download_descriptor_fn.is_some() {
             let platform = Platform::current();
             return match self.download_descriptor(version, &platform).await {
                 Ok(Some(descriptor)) => rez_receipt_matches(
