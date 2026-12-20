@@ -47,6 +47,11 @@ dist/
 $null
 
 *.txt
+!llms.txt
+!llms-full.txt
+!docs/public/robots.txt
+!docs/public/llms.txt
+!docs/public/llms-full.txt
 .vite/
 test_toml.rs
 .jj/

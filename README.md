@@ -6,12 +6,12 @@
 
 *Built for the AI-native era: Unix Philosophy meets Scriptability*
 
-[中文文档](README_zh.md) | [Documentation](https://docs.rs/vx) | [Quick Start](#quick-start) | [Examples](#real-world-examples)
+[中文文档](README_zh.md) | [Documentation](https://vx-org.github.io/vx/) | [Quick Start](#quick-start) | [Examples](#real-world-examples) | [llms.txt](https://vx-org.github.io/vx/llms.txt)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust](https://img.shields.io/badge/rust-1.95.0+-blue.svg)](https://www.rust-lang.org)
-[![Test](https://github.com/vx-org/vx/workflows/Test/badge.svg)](https://github.com/vx-org/vx/actions)
-[![Release](https://github.com/vx-org/vx/workflows/Release/badge.svg)](https://github.com/vx-org/vx/actions)
+[![CI](https://github.com/vx-org/vx/actions/workflows/ci.yml/badge.svg)](https://github.com/vx-org/vx/actions/workflows/ci.yml)
+[![Release](https://github.com/vx-org/vx/actions/workflows/release.yml/badge.svg)](https://github.com/vx-org/vx/actions/workflows/release.yml)
 [![codecov](https://codecov.io/gh/vx-org/vx/branch/main/graph/badge.svg)](https://codecov.io/gh/vx-org/vx)
 [![GitHub release](https://img.shields.io/github/release/vx-org/vx.svg)](https://github.com/vx-org/vx/releases)
 [![GitHub downloads](https://img.shields.io/github/downloads/vx-org/vx/total.svg)](https://github.com/vx-org/vx/releases)
@@ -100,7 +100,7 @@ powershell -c "irm https://raw.githubusercontent.com/vx-org/vx/main/install.ps1 
 
 ```bash
 # 1) Pin a stable installer version (recommended for CI and enterprise networks)
-VX_VERSION="0.9.6" curl -fsSL https://raw.githubusercontent.com/vx-org/vx/main/install.sh | bash
+VX_VERSION="0.9.40" curl -fsSL https://raw.githubusercontent.com/vx-org/vx/main/install.sh | bash
 
 # 2) Configure multi-source release mirrors (comma separated)
 VX_RELEASE_BASE_URLS="https://mirror.example.com/vx/releases,https://github.com/vx-org/vx/releases" \
@@ -603,9 +603,17 @@ Use vx in your CI/CD workflows:
 - run: vx npm test
 ```
 
-> **Note**: Use `@main` for latest, or pin to a specific release tag (e.g., `@vx-v0.9.13`). Check [releases](https://github.com/vx-org/vx/releases) for the latest version.
+> **Note**: Use `@main` for latest, or pin to a specific release tag (e.g., `@vx-v0.9.40`). Check [releases](https://github.com/vx-org/vx/releases) for the latest version.
 
 See [GitHub Action Guide](docs/guides/github-action.md) for full documentation.
+
+---
+
+## For AI Agents & Ecosystem
+
+- **Machine-readable documentation**: [`llms.txt`](https://vx-org.github.io/vx/llms.txt) · [`llms-full.txt`](https://vx-org.github.io/vx/llms-full.txt) · [`AGENTS.md`](AGENTS.md)
+- **Bundled Agent Skills**: [`skills/`](skills/README.md) (`vx-usage`, `vx-commands`, `vx-project`, `vx-best-practices`, `vx-troubleshooting`, `vx-repo-contract`)
+- **VX Organization Ecosystem**: [`vx-org`](https://github.com/vx-org) · [`rez-next`](https://github.com/vx-org/rez-next) · [`vx-rez-adapter`](https://github.com/vx-org/vx-rez-adapter) · [`vx-rez-packages`](https://github.com/vx-org/vx-rez-packages) · [`mirrors`](https://github.com/vx-org/mirrors)
 
 ---
 
@@ -625,7 +633,7 @@ MIT License - see [LICENSE](LICENSE) for details.
 
 ## Support
 
-- **Documentation**: [GitHub Wiki](https://github.com/vx-org/vx/wiki)
+- **Documentation**: [vx-org.github.io/vx](https://vx-org.github.io/vx/) ([llms.txt](https://vx-org.github.io/vx/llms.txt))
 - **Discussions**: [GitHub Discussions](https://github.com/vx-org/vx/discussions)
 - **Issues**: [Bug Reports](https://github.com/vx-org/vx/issues)
 - **Contact**: <hal.long@outlook.com>

@@ -9,7 +9,10 @@ vx eliminates the complexity of managing multiple language runtimes (Node.js, Py
 - **Platforms**: Windows, macOS, Linux (x86_64, aarch64)
 - **Language**: Rust 1.95.0+
 - **License**: MIT
+- **Website**: https://vx-org.github.io/vx/
+- **Chinese Website**: https://vx-org.github.io/vx/zh/
 - **Repository**: https://github.com/vx-org/vx
+- **Organization**: https://github.com/vx-org
 - **Releases**: https://github.com/vx-org/vx/releases
 - **AI Agent Entry Point**: [AGENTS.md](https://github.com/vx-org/vx/blob/main/AGENTS.md)
 - **Claude Code Instructions**: [CLAUDE.md](https://github.com/vx-org/vx/blob/main/CLAUDE.md)

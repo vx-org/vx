@@ -6,12 +6,12 @@
 
 *为 AI 原生时代而生：Unix 哲学与可脚本化的完美结合*
 
-[English](README.md) | [文档](https://docs.rs/vx) | [快速开始](#快速开始) | [示例](#实际示例)
+[English](README.md) | [中文文档](https://vx-org.github.io/vx/zh/) | [快速开始](#快速开始) | [示例](#实际示例) | [llms.txt](https://vx-org.github.io/vx/llms.txt)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Rust](https://img.shields.io/badge/rust-1.95.0+-blue.svg)](https://www.rust-lang.org)
-[![Test](https://github.com/vx-org/vx/workflows/Test/badge.svg)](https://github.com/vx-org/vx/actions)
-[![Release](https://github.com/vx-org/vx/workflows/Release/badge.svg)](https://github.com/vx-org/vx/actions)
+[![CI](https://github.com/vx-org/vx/actions/workflows/ci.yml/badge.svg)](https://github.com/vx-org/vx/actions/workflows/ci.yml)
+[![Release](https://github.com/vx-org/vx/actions/workflows/release.yml/badge.svg)](https://github.com/vx-org/vx/actions/workflows/release.yml)
 [![codecov](https://codecov.io/gh/vx-org/vx/branch/main/graph/badge.svg)](https://codecov.io/gh/vx-org/vx)
 [![GitHub release](https://img.shields.io/github/release/vx-org/vx.svg)](https://github.com/vx-org/vx/releases)
 [![GitHub downloads](https://img.shields.io/github/downloads/vx-org/vx/total.svg)](https://github.com/vx-org/vx/releases)
@@ -100,7 +100,7 @@ powershell -c "irm https://raw.githubusercontent.com/vx-org/vx/main/install.ps1 
 
 ```bash
 # 1）固定稳定安装版本（推荐用于 CI 与企业网络）
-VX_VERSION="0.9.6" curl -fsSL https://raw.githubusercontent.com/vx-org/vx/main/install.sh | bash
+VX_VERSION="0.9.40" curl -fsSL https://raw.githubusercontent.com/vx-org/vx/main/install.sh | bash
 
 # 2）配置多源发布镜像（逗号分隔）
 VX_RELEASE_BASE_URLS="https://mirror.example.com/vx/releases,https://github.com/vx-org/vx/releases" \
@@ -603,9 +603,17 @@ cargo install --git https://github.com/vx-org/vx
 - run: vx npm test
 ```
 
-> **注意**: 请使用 `@main` 获取最新版本，或使用具体的版本标签（如 `@vx-v0.9.13`）。查看 [releases](https://github.com/vx-org/vx/releases) 获取最新版本。
+> **注意**: 请使用 `@main` 获取最新版本，或使用具体的版本标签（如 `@vx-v0.9.40`）。查看 [releases](https://github.com/vx-org/vx/releases) 获取最新版本。
 
 详细文档请参阅 [GitHub Action 指南](docs/guides/github-action.md)。
+
+---
+
+## 面向 AI Agent 与生态
+
+- **机器可读文档**：[`llms.txt`](https://vx-org.github.io/vx/llms.txt) · [`llms-full.txt`](https://vx-org.github.io/vx/llms-full.txt) · [`AGENTS.md`](AGENTS.md)
+- **内置 Agent Skills**：[`skills/`](skills/README.md)（`vx-usage`、`vx-commands`、`vx-project`、`vx-best-practices`、`vx-troubleshooting`、`vx-repo-contract`）
+- **VX 组织生态**：[`vx-org`](https://github.com/vx-org) · [`rez-next`](https://github.com/vx-org/rez-next) · [`vx-rez-adapter`](https://github.com/vx-org/vx-rez-adapter) · [`vx-rez-packages`](https://github.com/vx-org/vx-rez-packages) · [`mirrors`](https://github.com/vx-org/mirrors)
 
 ---
 
@@ -625,7 +633,7 @@ MIT 许可证 - 详情请参见 [LICENSE](LICENSE)。
 
 ## 支持
 
-- **文档**: [GitHub Wiki](https://github.com/vx-org/vx/wiki)
+- **文档**: [vx-org.github.io/vx/zh/](https://vx-org.github.io/vx/zh/)（[llms.txt](https://vx-org.github.io/vx/llms.txt)）
 - **讨论**: [GitHub Discussions](https://github.com/vx-org/vx/discussions)
 - **问题**: [Bug Reports](https://github.com/vx-org/vx/issues)
 - **联系**: <hal.long@outlook.com>
