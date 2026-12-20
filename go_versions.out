@@ -1,0 +1,9 @@
+entries: 365
+go1.27.1 stable=True linux-amd64 archives=['go1.27.1.linux-amd64.tar.gz']
+go1.27.0 stable=True linux-amd64 archives=['go1.27.0.linux-amd64.tar.gz']
+go1.27rc3 stable=False linux-amd64 archives=['go1.27rc3.linux-amd64.tar.gz']
+go1.27rc2 stable=False linux-amd64 archives=['go1.27rc2.linux-amd64.tar.gz']
+go1.27rc1 stable=False linux-amd64 archives=['go1.27rc1.linux-amd64.tar.gz']
+go1.26.8 stable=True linux-amd64 archives=['go1.26.8.linux-amd64.tar.gz']
+go1.26.7 stable=True linux-amd64 archives=['go1.26.7.linux-amd64.tar.gz']
+go1.26.6 stable=True linux-amd64 archives=['go1.26.6.linux-amd64.tar.gz']

@@ -1,0 +1,37 @@
+
+===== PASS-0927 =====
+ 1415| 2026-09-27T22:38:52.8415471Z   fail-on-cache-miss: false
+ 1426| 2026-09-27T22:38:53.0484245Z Cache not found for input keys: Linux-vx-tools-test-1a4965e9f85e9265e22df80ecc01e7adefab33d4e37c5185f575ab70c0a2557b, Linux-vx-tools-test-
+ 1574| 2026-09-27T22:38:54.4521880Z ##[start-action display=Create cachekey;id=__self.__dtolnay_rust-toolchain.rustc-version]
+ 1578| 2026-09-27T22:38:54.4542161Z echo "cachekey=$(echo $DATE$HASH | head -c12)" >> $GITHUB_OUTPUT
+ 1767| 2026-09-27T22:38:55.0982167Z ##[group]Run which sccache || echo "sccache not found in PATH"
+ 1768| 2026-09-27T22:38:55.0982600Z which sccache || echo "sccache not found in PATH"
+ 1788| 2026-09-27T22:38:55.1746198Z   key: sccache-v2-Linux-effa545aab64981ea11a289ab1f8f3452844fd45bdd260fb3c671ad5d7e228dd
+ 1789| 2026-09-27T22:38:55.1747166Z   restore-keys: sccache-v2-Linux-
+ 1793| 2026-09-27T22:38:55.1748027Z   fail-on-cache-miss: false
+ 1806| 2026-09-27T22:38:55.3922558Z Cache hit for: sccache-v2-Linux-effa545aab64981ea11a289ab1f8f3452844fd45bdd260fb3c671ad5d7e228dd
+ 1811| 2026-09-27T22:38:57.9687614Z Cache restored successfully
+ 1812| 2026-09-27T22:38:57.9915698Z Cache restored from key: sccache-v2-Linux-effa545aab64981ea11a289ab1f8f3452844fd45bdd260fb3c671ad5d7e228dd
+ 1854| 2026-09-27T22:39:06.5551467Z Cache Key:
+ 1906| 2026-09-27T22:39:06.6478079Z No cache found.
+ 3934| 2026-09-27T22:51:05.6590909Z Cache Key:
+ 3996| 2026-09-27T22:51:15.1762943Z Cache hit occurred on the primary key sccache-v2-Linux-effa545aab64981ea11a289ab1f8f3452844fd45bdd260fb3c671ad5d7e228dd, not saving cache.
+ 4004| 2026-09-27T22:51:34.5349378Z Cache saved with key: Linux-vx-tools-test-1a4965e9f85e9265e22df80ecc01e7adefab33d4e37c5185f575ab70c0a2557b
+ 1406| INV 2026-09-27T22:38:52.7095562Z installed_count: 49
+
+===== FAIL-0928 =====
+ 1415| 2026-09-28T14:26:40.4780704Z   fail-on-cache-miss: false
+ 1426| 2026-09-28T14:26:40.8660712Z Cache not found for input keys: Linux-vx-tools-test-41f1d920c4dac6113b7bb2b8160531a4c8ceeb34ca809ba68757d3a99cf5ca6f, Linux-vx-tools-test-
+ 1574| 2026-09-28T14:26:42.6549245Z ##[start-action display=Create cachekey;id=__self.__dtolnay_rust-toolchain.rustc-version]
+ 1578| 2026-09-28T14:26:42.6569980Z echo "cachekey=$(echo $DATE$HASH | head -c12)" >> $GITHUB_OUTPUT
+ 1767| 2026-09-28T14:26:43.3925420Z ##[group]Run which sccache || echo "sccache not found in PATH"
+ 1768| 2026-09-28T14:26:43.3925870Z which sccache || echo "sccache not found in PATH"
+ 1788| 2026-09-28T14:26:43.4694428Z   key: sccache-v2-Linux-effa545aab64981ea11a289ab1f8f3452844fd45bdd260fb3c671ad5d7e228dd
+ 1789| 2026-09-28T14:26:43.4695286Z   restore-keys: sccache-v2-Linux-
+ 1793| 2026-09-28T14:26:43.4696433Z   fail-on-cache-miss: false
+ 1806| 2026-09-28T14:26:43.8345466Z Cache hit for: sccache-v2-Linux-effa545aab64981ea11a289ab1f8f3452844fd45bdd260fb3c671ad5d7e228dd
+ 1813| 2026-09-28T14:26:48.4562844Z Cache restored successfully
+ 1814| 2026-09-28T14:26:48.4753494Z Cache restored from key: sccache-v2-Linux-effa545aab64981ea11a289ab1f8f3452844fd45bdd260fb3c671ad5d7e228dd
+ 1856| 2026-09-28T14:26:57.8173389Z Cache Key:
+ 1908| 2026-09-28T14:26:58.0696372Z No cache found.
+ 1406| INV 2026-09-28T14:26:40.3582878Z installed_count: 49

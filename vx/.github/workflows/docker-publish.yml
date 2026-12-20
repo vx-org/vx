@@ -1,0 +1,401 @@
+name: Docker Publish
+
+# Publish Docker images to Docker Hub and GitHub Container Registry
+# Triggered after successful release or manually
+#
+# This workflow publishes two types of images:
+# 1. Base image (vx:latest) - minimal image with just vx
+# 2. Tools image (vx:tools-latest) - includes pre-installed common tools (uv, ruff, node)
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish (e.g., v1.0.0)"
+        required: true
+        type: string
+      build_tools_image:
+        description: "Also build the tools image (with pre-installed uv, ruff, node)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  DOCKER_HUB_REPO: longhal/vx
+  GHCR_REPO: ghcr.io/loonghao/vx
+
+jobs:
+  check-release:
+    runs-on: ubuntu-latest
+    if: github.event.workflow_run.conclusion == 'success' || github.event_name == 'workflow_dispatch'
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      version_short: ${{ steps.version.outputs.version_short }}
+    steps:
+      - name: Download release tag artifact
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-tag
+          path: .
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+      - name: Get version
+        id: version
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VERSION="${{ github.event.inputs.version }}"
+          else
+            VERSION=$(cat release-tag.txt)
+          fi
+
+          echo "Raw version from release: $VERSION"
+
+          # Store original version for downloading release assets
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+          # Extract short version: v0.5.15 -> 0.5.15
+          VERSION_SHORT="${VERSION#v}"
+          echo "version_short=${VERSION_SHORT}" >> $GITHUB_OUTPUT
+          echo "Detected version: $VERSION, short version: $VERSION_SHORT"
+
+  build-and-push:
+    needs: check-release
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux/amd64
+          - linux/arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Download release binary
+        run: |
+          VERSION="${{ needs.check-release.outputs.version }}"
+
+          # Determine architecture
+          # Use gnu builds for Debian/glibc compatibility
+          # This ensures all tools installed by vx work correctly
+          if [[ "${{ matrix.platform }}" == "linux/amd64" ]]; then
+            ARCH="x86_64-unknown-linux-gnu"
+          else
+            ARCH="aarch64-unknown-linux-gnu"
+          fi
+
+          # Try versioned format first (newer releases), then fall back to non-versioned format
+          VERSION_NUM=$(echo "${VERSION}" | sed -E 's/^(vx-)?v//')
+          DOWNLOAD_URL_VERSIONED="https://github.com/loonghao/vx/releases/download/${VERSION}/vx-${VERSION_NUM}-${ARCH}.tar.gz"
+          DOWNLOAD_URL_COMPAT="https://github.com/loonghao/vx/releases/download/${VERSION}/vx-${ARCH}.tar.gz"
+
+          echo "Trying versioned URL: $DOWNLOAD_URL_VERSIONED"
+          if curl -fsSL "$DOWNLOAD_URL_VERSIONED" -o vx.tar.gz 2>/dev/null; then
+            echo "Downloaded from versioned URL"
+          else
+            echo "Versioned URL failed, trying compatible URL: $DOWNLOAD_URL_COMPAT"
+            curl -fsSL "$DOWNLOAD_URL_COMPAT" -o vx.tar.gz
+          fi
+
+          tar -xzf vx.tar.gz
+          chmod +x vx
+
+          # Verify binary
+          file vx
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract platform suffix
+        id: platform
+        run: |
+          PLATFORM="${{ matrix.platform }}"
+          SUFFIX="${PLATFORM//\//-}"
+          echo "suffix=$SUFFIX" >> $GITHUB_OUTPUT
+
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: pkg/docker/Dockerfile.prebuilt
+          platforms: ${{ matrix.platform }}
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.DOCKER_HUB_REPO }}:${{ needs.check-release.outputs.version_short }}-${{ steps.platform.outputs.suffix }}
+            ${{ env.GHCR_REPO }}:${{ needs.check-release.outputs.version_short }}-${{ steps.platform.outputs.suffix }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.check-release.outputs.version_short }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+  create-manifest:
+    needs: [check-release, build-and-push]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push Docker Hub manifest
+        run: |
+          VERSION_SHORT="${{ needs.check-release.outputs.version_short }}"
+
+          echo "Creating Docker Hub manifests for version: ${VERSION_SHORT}"
+
+          # Remove existing manifests to avoid "is a manifest list" error
+          docker manifest rm ${{ env.DOCKER_HUB_REPO }}:${VERSION_SHORT} 2>/dev/null || true
+          docker manifest rm ${{ env.DOCKER_HUB_REPO }}:latest 2>/dev/null || true
+
+          # Create versioned manifest (e.g., 0.5.15)
+          docker manifest create ${{ env.DOCKER_HUB_REPO }}:${VERSION_SHORT} \
+            ${{ env.DOCKER_HUB_REPO }}:${VERSION_SHORT}-linux-amd64 \
+            ${{ env.DOCKER_HUB_REPO }}:${VERSION_SHORT}-linux-arm64
+          docker manifest push ${{ env.DOCKER_HUB_REPO }}:${VERSION_SHORT}
+
+          # Create latest manifest
+          docker manifest create ${{ env.DOCKER_HUB_REPO }}:latest \
+            ${{ env.DOCKER_HUB_REPO }}:${VERSION_SHORT}-linux-amd64 \
+            ${{ env.DOCKER_HUB_REPO }}:${VERSION_SHORT}-linux-arm64
+          docker manifest push ${{ env.DOCKER_HUB_REPO }}:latest
+
+      - name: Create and push GHCR manifest
+        run: |
+          VERSION_SHORT="${{ needs.check-release.outputs.version_short }}"
+
+          echo "Creating GHCR manifests for version: ${VERSION_SHORT}"
+
+          # Remove existing manifests to avoid "is a manifest list" error
+          docker manifest rm ${{ env.GHCR_REPO }}:${VERSION_SHORT} 2>/dev/null || true
+          docker manifest rm ${{ env.GHCR_REPO }}:latest 2>/dev/null || true
+
+          # Create versioned manifest (e.g., 0.5.15)
+          docker manifest create ${{ env.GHCR_REPO }}:${VERSION_SHORT} \
+            ${{ env.GHCR_REPO }}:${VERSION_SHORT}-linux-amd64 \
+            ${{ env.GHCR_REPO }}:${VERSION_SHORT}-linux-arm64
+          docker manifest push ${{ env.GHCR_REPO }}:${VERSION_SHORT}
+
+          # Create latest manifest
+          docker manifest create ${{ env.GHCR_REPO }}:latest \
+            ${{ env.GHCR_REPO }}:${VERSION_SHORT}-linux-amd64 \
+            ${{ env.GHCR_REPO }}:${VERSION_SHORT}-linux-arm64
+          docker manifest push ${{ env.GHCR_REPO }}:latest
+
+  # Build and push the tools image (with pre-installed common tools)
+  # This image includes uv, ruff, and node pre-installed for faster CI/CD workflows
+  build-and-push-tools:
+    needs: [check-release, create-manifest]
+    runs-on: ubuntu-latest
+    # Build tools image by default for workflow_run, or when explicitly requested
+    if: github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && github.event.inputs.build_tools_image == 'true')
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - linux/amd64
+          - linux/arm64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Download release binary
+        run: |
+          VERSION="${{ needs.check-release.outputs.version }}"
+
+          # Determine architecture
+          # Use gnu builds for Debian/glibc compatibility
+          # This ensures all tools installed by vx work correctly
+          if [[ "${{ matrix.platform }}" == "linux/amd64" ]]; then
+            ARCH="x86_64-unknown-linux-gnu"
+          else
+            ARCH="aarch64-unknown-linux-gnu"
+          fi
+
+          # Try versioned format first, then fall back to non-versioned format
+          VERSION_NUM=$(echo "${VERSION}" | sed -E 's/^(vx-)?v//')
+          DOWNLOAD_URL_VERSIONED="https://github.com/loonghao/vx/releases/download/${VERSION}/vx-${VERSION_NUM}-${ARCH}.tar.gz"
+          DOWNLOAD_URL_COMPAT="https://github.com/loonghao/vx/releases/download/${VERSION}/vx-${ARCH}.tar.gz"
+
+          echo "Trying versioned URL: $DOWNLOAD_URL_VERSIONED"
+          if curl -fsSL "$DOWNLOAD_URL_VERSIONED" -o vx.tar.gz 2>/dev/null; then
+            echo "Downloaded from versioned URL"
+          else
+            echo "Versioned URL failed, trying compatible URL: $DOWNLOAD_URL_COMPAT"
+            curl -fsSL "$DOWNLOAD_URL_COMPAT" -o vx.tar.gz
+          fi
+
+          tar -xzf vx.tar.gz
+          chmod +x vx
+
+          # Verify binary
+          file vx
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract platform suffix
+        id: platform
+        run: |
+          PLATFORM="${{ matrix.platform }}"
+          SUFFIX="${PLATFORM//\//-}"
+          echo "suffix=$SUFFIX" >> $GITHUB_OUTPUT
+
+      - name: Build and push tools image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: pkg/docker/Dockerfile.tools
+          platforms: ${{ matrix.platform }}
+          push: true
+          provenance: false
+          tags: |
+            ${{ env.DOCKER_HUB_REPO }}:tools-${{ needs.check-release.outputs.version_short }}-${{ steps.platform.outputs.suffix }}
+            ${{ env.GHCR_REPO }}:tools-${{ needs.check-release.outputs.version_short }}-${{ steps.platform.outputs.suffix }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.check-release.outputs.version_short }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=vx with pre-installed tools (uv, ruff, node)
+
+  create-tools-manifest:
+    needs: [check-release, build-and-push-tools]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Login to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push Docker Hub tools manifest
+        run: |
+          VERSION_SHORT="${{ needs.check-release.outputs.version_short }}"
+
+          echo "Creating Docker Hub tools manifests for version: ${VERSION_SHORT}"
+
+          # Remove existing manifests to avoid "is a manifest list" error
+          docker manifest rm ${{ env.DOCKER_HUB_REPO }}:tools-${VERSION_SHORT} 2>/dev/null || true
+          docker manifest rm ${{ env.DOCKER_HUB_REPO }}:tools-latest 2>/dev/null || true
+
+          # Create versioned tools manifest (e.g., tools-0.5.15)
+          docker manifest create ${{ env.DOCKER_HUB_REPO }}:tools-${VERSION_SHORT} \
+            ${{ env.DOCKER_HUB_REPO }}:tools-${VERSION_SHORT}-linux-amd64 \
+            ${{ env.DOCKER_HUB_REPO }}:tools-${VERSION_SHORT}-linux-arm64
+          docker manifest push ${{ env.DOCKER_HUB_REPO }}:tools-${VERSION_SHORT}
+
+          # Create tools-latest manifest
+          docker manifest create ${{ env.DOCKER_HUB_REPO }}:tools-latest \
+            ${{ env.DOCKER_HUB_REPO }}:tools-${VERSION_SHORT}-linux-amd64 \
+            ${{ env.DOCKER_HUB_REPO }}:tools-${VERSION_SHORT}-linux-arm64
+          docker manifest push ${{ env.DOCKER_HUB_REPO }}:tools-latest
+
+      - name: Create and push GHCR tools manifest
+        run: |
+          VERSION_SHORT="${{ needs.check-release.outputs.version_short }}"
+
+          echo "Creating GHCR tools manifests for version: ${VERSION_SHORT}"
+
+          # Remove existing manifests to avoid "is a manifest list" error
+          docker manifest rm ${{ env.GHCR_REPO }}:tools-${VERSION_SHORT} 2>/dev/null || true
+          docker manifest rm ${{ env.GHCR_REPO }}:tools-latest 2>/dev/null || true
+
+          # Create versioned tools manifest (e.g., tools-0.5.15)
+          docker manifest create ${{ env.GHCR_REPO }}:tools-${VERSION_SHORT} \
+            ${{ env.GHCR_REPO }}:tools-${VERSION_SHORT}-linux-amd64 \
+            ${{ env.GHCR_REPO }}:tools-${VERSION_SHORT}-linux-arm64
+          docker manifest push ${{ env.GHCR_REPO }}:tools-${VERSION_SHORT}
+
+          # Create tools-latest manifest
+          docker manifest create ${{ env.GHCR_REPO }}:tools-latest \
+            ${{ env.GHCR_REPO }}:tools-${VERSION_SHORT}-linux-amd64 \
+            ${{ env.GHCR_REPO }}:tools-${VERSION_SHORT}-linux-arm64
+          docker manifest push ${{ env.GHCR_REPO }}:tools-latest
+
+  summary:
+    needs: [check-release, create-manifest, create-tools-manifest]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Summary
+        run: |
+          VERSION_SHORT="${{ needs.check-release.outputs.version_short }}"
+          echo "## Docker Images Published" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Version:** ${VERSION_SHORT}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Base Image (minimal)" >> $GITHUB_STEP_SUMMARY
+          echo '```bash' >> $GITHUB_STEP_SUMMARY
+          echo "# Docker Hub" >> $GITHUB_STEP_SUMMARY
+          echo "docker pull longhal/vx:${VERSION_SHORT}" >> $GITHUB_STEP_SUMMARY
+          echo "docker pull longhal/vx:latest" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "# GitHub Container Registry" >> $GITHUB_STEP_SUMMARY
+          echo "docker pull ghcr.io/loonghao/vx:${VERSION_SHORT}" >> $GITHUB_STEP_SUMMARY
+          echo "docker pull ghcr.io/loonghao/vx:latest" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### Tools Image (with pre-installed uv, ruff, node)" >> $GITHUB_STEP_SUMMARY
+          echo '```bash' >> $GITHUB_STEP_SUMMARY
+          echo "# Docker Hub" >> $GITHUB_STEP_SUMMARY
+          echo "docker pull longhal/vx:tools-${VERSION_SHORT}" >> $GITHUB_STEP_SUMMARY
+          echo "docker pull longhal/vx:tools-latest" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "# GitHub Container Registry" >> $GITHUB_STEP_SUMMARY
+          echo "docker pull ghcr.io/loonghao/vx:tools-${VERSION_SHORT}" >> $GITHUB_STEP_SUMMARY
+          echo "docker pull ghcr.io/loonghao/vx:tools-latest" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY

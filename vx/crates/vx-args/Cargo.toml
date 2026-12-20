@@ -1,0 +1,18 @@
+[package]
+name = "vx-args"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Argument parsing and variable interpolation for vx scripts"
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+regex = { workspace = true }
+indexmap = { version = "2.13", features = ["serde"] }
+vx-paths = { path = "../vx-paths" }
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
+
+[dev-dependencies]
+rstest = { workspace = true }
