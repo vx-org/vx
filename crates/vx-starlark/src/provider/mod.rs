@@ -684,13 +684,15 @@ impl StarlarkProvider {
                 map.insert("os".to_string(), os_list);
                 map
             }),
-            package_alias: star_meta.package_alias.map(|(ecosystem, package)| {
-                crate::provider::types::PackageAlias {
-                    ecosystem,
-                    package,
-                    executable: None,
-                }
-            }),
+            package_alias: star_meta
+                .package_alias
+                .map(
+                    |(ecosystem, package, executable)| crate::provider::types::PackageAlias {
+                        ecosystem,
+                        package,
+                        executable,
+                    },
+                ),
             package_prefixes: star_meta.package_prefixes,
             vx_version_req: star_meta.vx_version,
         };

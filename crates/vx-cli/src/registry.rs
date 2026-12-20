@@ -300,11 +300,11 @@ fn build_package_alias_cache() -> HashMap<String, PackageAlias> {
 
     for (name, star_content) in ALL_PROVIDER_STARS {
         let meta = StarMetadata::parse(star_content);
-        if let Some((ecosystem, package)) = &meta.package_alias {
+        if let Some((ecosystem, package, executable)) = &meta.package_alias {
             let alias = PackageAlias {
                 ecosystem: ecosystem.clone(),
                 package: package.clone(),
-                executable: None,
+                executable: executable.clone(),
             };
 
             // Map provider name
@@ -329,11 +329,11 @@ fn build_package_alias_cache() -> HashMap<String, PackageAlias> {
     // Also include user overrides
     for (name, star_content) in load_star_overrides() {
         let meta = StarMetadata::parse(&star_content);
-        if let Some((ecosystem, package)) = &meta.package_alias {
+        if let Some((ecosystem, package, executable)) = &meta.package_alias {
             let alias = PackageAlias {
                 ecosystem: ecosystem.clone(),
                 package: package.clone(),
-                executable: None,
+                executable: executable.clone(),
             };
             cache.insert(name, alias.clone());
             for runtime in &meta.runtimes {

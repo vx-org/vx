@@ -25,7 +25,8 @@ pub struct StarMetadata {
     /// pip package name (from `pip_package = "..."`)
     pub pip_package: Option<String>,
     /// Package alias (from `package_alias = {"ecosystem": "uvx", "package": "meson"}`)
-    pub package_alias: Option<(String, String)>,
+    /// with an optional executable override.
+    pub package_alias: Option<(String, String, Option<String>)>,
     /// Supported package prefixes for ecosystem:package syntax (RFC 0027)
     pub package_prefixes: Vec<String>,
     /// Ecosystem aliases declaring that this provider handles specific `ecosystem:package` calls.
@@ -935,7 +936,7 @@ fn extract_dict_platform_os(body: &str) -> Vec<String> {
 }
 
 /// Extract `package_alias = {"ecosystem": "...", "package": "..."}` from provider.star.
-fn extract_package_alias(source: &str) -> Option<(String, String)> {
+fn extract_package_alias(source: &str) -> Option<(String, String, Option<String>)> {
     for line in source.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("package_alias") {
@@ -947,7 +948,8 @@ fn extract_package_alias(source: &str) -> Option<(String, String)> {
                 {
                     let ecosystem = extract_dict_string_value(dict_body, "ecosystem")?;
                     let package = extract_dict_string_value(dict_body, "package")?;
-                    return Some((ecosystem, package));
+                    let executable = extract_dict_string_value(dict_body, "executable");
+                    return Some((ecosystem, package, executable));
                 }
             }
         }

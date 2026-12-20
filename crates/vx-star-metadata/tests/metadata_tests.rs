@@ -161,6 +161,26 @@ fn test_parse_name() {
 }
 
 #[test]
+fn test_parse_package_alias_executable_override() {
+    let meta = StarMetadata::parse(
+        r#"
+name = "codebuddy"
+package_alias = {"ecosystem": "npm", "package": "@tencent-ai/codebuddy-code", "executable": "codebuddy"}
+runtimes = [runtime_def("codebuddy")]
+"#,
+    );
+
+    assert_eq!(
+        meta.package_alias,
+        Some((
+            "npm".to_string(),
+            "@tencent-ai/codebuddy-code".to_string(),
+            Some("codebuddy".to_string()),
+        ))
+    );
+}
+
+#[test]
 fn test_parse_description() {
     let meta = StarMetadata::parse(SAMPLE_STAR);
     assert_eq!(
