@@ -2,6 +2,24 @@
 
 vx supports tools for AI and machine learning development, making it easy to set up local AI environments and integrate AI workflows into your projects.
 
+## AI Coding Agents
+
+vx can run CodeBuddy through its official npm package while managing the required
+Node.js runtime:
+
+```bash
+vx codebuddy --version
+vx codebuddy-code --version
+vx cbc --version
+```
+
+| Command | Package | Ecosystem |
+|---------|---------|-----------|
+| `vx codebuddy` (`vx codebuddy-code`, `vx cbc`) | `@tencent-ai/codebuddy-code` | npm |
+
+CodeBuddy requires Node.js 18 or later. vx resolves that dependency and routes
+the command through the package's `codebuddy` executable.
+
 ## Ollama
 
 Run large language models locally.
