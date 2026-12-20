@@ -1,0 +1,50 @@
+[package]
+name = "vx-starlark"
+version.workspace = true
+edition.workspace = true
+description = "Starlark scripting support for vx providers"
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+test-mocks = []
+
+[dependencies]
+# Core
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+# Starlark runtime (Facebook's Rust implementation)
+starlark = { version = "0.13" }
+starlark_derive = { version = "0.14" }
+
+# Serialization
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# HTTP client (for building minimal RuntimeContext in descriptor resolvers)
+reqwest = { workspace = true }
+
+# Utilities
+tokio = { workspace = true }
+once_cell = { workspace = true }
+dirs = { workspace = true }
+chrono = { workspace = true }
+which = { workspace = true }
+semver = { workspace = true }
+
+# Internal dependencies
+vx-runtime-core = { workspace = true }
+vx-paths = { path = "../vx-paths" }
+vx-runtime = { path = "../vx-runtime", features = ["testing"] }
+vx-star-metadata = { path = "../vx-star-metadata" }
+vx-version-fetcher = { path = "../vx-version-fetcher" }
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
+
+[dev-dependencies]
+rstest = { workspace = true }
+tempfile = { workspace = true }
+tokio-test = { workspace = true }

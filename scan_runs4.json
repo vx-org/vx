@@ -1,0 +1,164 @@
+[
+ {
+  "created": "2026-09-28T14:17:03Z",
+  "branch": "agent/pm-delivery/skills-global-3733",
+  "sha": "f7e3382840f3",
+  "conclusion": "failure",
+  "job_id": 108973895736,
+  "run_id": 36434809387,
+  "url": "https://github.com/loonghao/vx/actions/runs/36434809387",
+  "vet": [
+   0,
+   2,
+   4
+  ],
+  "syn": [
+   0,
+   2,
+   4
+  ],
+  "hello": [
+   1,
+   0,
+   0
+  ],
+  "gorun_hello_pass": 1,
+  "notool": 6,
+  "go_versions_seen": []
+ },
+ {
+  "created": "2026-09-28T00:47:52Z",
+  "branch": "main",
+  "sha": "0ee84993e239",
+  "conclusion": "success",
+  "job_id": 108747380327,
+  "run_id": 36363531894,
+  "url": "https://github.com/loonghao/vx/actions/runs/36363531894",
+  "vet": [
+   0,
+   0,
+   0
+  ],
+  "syn": [
+   0,
+   0,
+   0
+  ],
+  "hello": [
+   0,
+   0,
+   0
+  ],
+  "gorun_hello_pass": 0,
+  "notool": 0,
+  "go_versions_seen": []
+ },
+ {
+  "created": "2026-09-27T22:22:53Z",
+  "branch": "agent/pm-delivery/skills-global-3733",
+  "sha": "b9dd8fedbd9c",
+  "conclusion": "success",
+  "job_id": 108723737271,
+  "run_id": 36355086377,
+  "url": "https://github.com/loonghao/vx/actions/runs/36355086377",
+  "vet": [
+   1,
+   0,
+   0
+  ],
+  "syn": [
+   1,
+   0,
+   0
+  ],
+  "hello": [
+   1,
+   0,
+   0
+  ],
+  "gorun_hello_pass": 1,
+  "notool": 0,
+  "go_versions_seen": []
+ },
+ {
+  "created": "2026-09-27T19:58:01Z",
+  "branch": "agent/pm-delivery/rust-toolchain-resolve-3732",
+  "sha": "1ef05ad89b76",
+  "conclusion": "success",
+  "job_id": 108709457206,
+  "run_id": 36346259444,
+  "url": "https://github.com/loonghao/vx/actions/runs/36346259444",
+  "vet": [
+   0,
+   0,
+   0
+  ],
+  "syn": [
+   0,
+   0,
+   0
+  ],
+  "hello": [
+   0,
+   0,
+   0
+  ],
+  "gorun_hello_pass": 0,
+  "notool": 0,
+  "go_versions_seen": []
+ },
+ {
+  "created": "2026-09-27T19:16:47Z",
+  "branch": "agent/rd-eng/skills-global-3733",
+  "sha": "d7ff228f09cf",
+  "conclusion": "success",
+  "job_id": 108698467480,
+  "run_id": 36343767575,
+  "url": "https://github.com/loonghao/vx/actions/runs/36343767575",
+  "vet": [
+   0,
+   0,
+   0
+  ],
+  "syn": [
+   0,
+   0,
+   0
+  ],
+  "hello": [
+   0,
+   0,
+   0
+  ],
+  "gorun_hello_pass": 0,
+  "notool": 0,
+  "go_versions_seen": []
+ },
+ {
+  "created": "2026-09-27T19:07:46Z",
+  "branch": "agent/pm-delivery/skills-global-3733",
+  "sha": "f24a60e54775",
+  "conclusion": "success",
+  "job_id": 108699372571,
+  "run_id": 36343210036,
+  "url": "https://github.com/loonghao/vx/actions/runs/36343210036",
+  "vet": [
+   1,
+   0,
+   0
+  ],
+  "syn": [
+   1,
+   0,
+   0
+  ],
+  "hello": [
+   1,
+   0,
+   0
+  ],
+  "gorun_hello_pass": 1,
+  "notool": 0,
+  "go_versions_seen": []
+ }
+]

@@ -1,0 +1,36 @@
+[package]
+name = "vx-metrics"
+version.workspace = true
+edition.workspace = true
+description = "Metrics, tracing and observability for vx"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+vx-paths = { workspace = true }
+
+anyhow = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+rust-embed = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# OpenTelemetry ecosystem
+opentelemetry = "0.32.0"
+opentelemetry_sdk = { version = "0.32.0", features = ["rt-tokio", "trace"] }
+opentelemetry-stdout = { version = "0.32.0", features = ["trace"] }
+tracing-opentelemetry = "0.33.0"
+workspace-hack = { version = "0.1", path = "../workspace-hack" }
+
+[dev-dependencies]
+rstest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tempfile = { workspace = true }

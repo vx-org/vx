@@ -1,0 +1,13 @@
+# Cargo configuration for vx project
+# This file sets stack size for Windows debug builds to prevent stack overflow
+# (clap derive-based CLI with many subcommands causes stack overflow in debug mode on Windows)
+
+[target.x86_64-pc-windows-msvc]
+rustflags = "-C link-args=/STACK:33554432"
+
+# Rust 1.95.0: remap-path-scope stabilized - control path information in binaries
+# Valid scopes: macro, diagnostics, documentation, debuginfo, coverage, object, all
+# "all"  - remap all paths (reproducible builds, privacy)
+# "none" - no path remapping (default)
+[build]
+rustflags = ["--remap-path-scope=all"]
