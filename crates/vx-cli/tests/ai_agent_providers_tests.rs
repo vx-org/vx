@@ -36,6 +36,12 @@ impl Drop for CwdGuard {
 /// `executable` is `None` only for `cline`, where the npm package and the binary
 /// share a name.
 const AGENT_PROVIDERS: &[(&str, &str, &str, Option<&str>)] = &[
+    (
+        "codebuddy",
+        "npm",
+        "@tencent-ai/codebuddy-code",
+        Some("codebuddy"),
+    ),
     ("claude", "npm", "@anthropic-ai/claude-code", Some("claude")),
     ("codex", "npm", "@openai/codex", Some("codex")),
     ("kimi", "npm", "@moonshot-ai/kimi-code", Some("kimi")),
@@ -49,6 +55,7 @@ const AGENT_PROVIDERS: &[(&str, &str, &str, Option<&str>)] = &[
 ];
 
 #[rstest]
+#[case::codebuddy("codebuddy", "npm", "@tencent-ai/codebuddy-code", Some("codebuddy"))]
 #[case::claude("claude", "npm", "@anthropic-ai/claude-code", Some("claude"))]
 #[case::codex("codex", "npm", "@openai/codex", Some("codex"))]
 #[case::kimi("kimi", "npm", "@moonshot-ai/kimi-code", Some("kimi"))]
@@ -80,6 +87,7 @@ fn agent_runtime_routes_to_its_package(
 /// The names `vx ai setup` uses must reach the same providers, so the two agent
 /// tables cannot silently drift apart.
 #[rstest]
+#[case::codebuddy("codebuddy", "@tencent-ai/codebuddy-code")]
 #[case::claude_code("claude-code", "@anthropic-ai/claude-code")]
 #[case::gemini_cli("gemini-cli", "@google/gemini-cli")]
 #[case::qwen_code("qwen-code", "@qwen-code/qwen-code")]

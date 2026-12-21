@@ -48,7 +48,7 @@ const SUPPORTED_AGENTS: &[AgentConfig] = &[
         name: "codebuddy",
         project_skills_dir: ".codebuddy/skills",
         global_skills_dir: ".codebuddy/skills",
-        provider: None,
+        provider: Some("codebuddy"),
     },
     AgentConfig {
         name: "claude-code",

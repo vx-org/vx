@@ -333,6 +333,10 @@ jobs:
       has-windows: ${{ steps.discover.outputs.has-windows }}
       total-runtimes: ${{ steps.discover.outputs.total-runtimes }}
       testable-runtimes: ${{ steps.discover.outputs.testable-runtimes }}
+      package-alias-providers: ${{ steps.discover.outputs.package-alias-providers }}
+      skipped-always-runtimes: ${{ steps.discover.outputs.skipped-always-runtimes }}
+      all-providers-static-or-skipped: ${{ steps.discover.outputs.all-providers-static-or-skipped }}
+      provider-subset: ${{ needs.check-changes.outputs.provider_subset }}
 
     steps:
       - name: Checkout code
@@ -374,10 +378,17 @@ jobs:
         run: |
           echo "Discovered runtimes: ${{ steps.discover.outputs.total-runtimes }}"
           echo "Testable runtimes:   ${{ steps.discover.outputs.testable-runtimes }}"
+          echo "Package-alias providers excluded: ${{ steps.discover.outputs.package-alias-providers }}"
+          echo "Always-skipped runtimes excluded: ${{ steps.discover.outputs.skipped-always-runtimes }}"
+          echo "All filtered providers static-only or skipped: ${{ steps.discover.outputs.all-providers-static-or-skipped }}"
 
           if [[ "${{ steps.discover.outputs.testable-runtimes }}" == "0" ]]; then
-            echo "No testable runtimes were discovered. Provider E2E coverage would be silently skipped." >&2
-            exit 1
+            if [[ "${{ needs.check-changes.outputs.provider_subset }}" == "true" && "${{ steps.discover.outputs.all-providers-static-or-skipped }}" == "true" ]]; then
+              echo "No direct-install runtimes were discovered; all changed providers are explicitly classified as package_alias or SKIP_ALWAYS."
+            else
+              echo "No testable runtimes were discovered. Provider E2E coverage would be silently skipped." >&2
+              exit 1
+            fi
           fi
 
       - name: Upload VX binary (Linux)
@@ -744,8 +755,12 @@ jobs:
           check_job "build-and-discover" "${{ needs.build-and-discover.result }}"
 
           if [[ "${{ needs.build-and-discover.outputs.testable-runtimes }}" == "0" ]]; then
-            echo "- ❌no testable runtimes discovered" >> "$GITHUB_STEP_SUMMARY"
-            failed=1
+            if [[ "${{ needs.build-and-discover.outputs.provider-subset }}" == "true" && "${{ needs.build-and-discover.outputs.all-providers-static-or-skipped }}" == "true" ]]; then
+              echo "- ⏭️ no direct-install runtimes; all changed providers are package_alias or SKIP_ALWAYS" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- ❌no testable runtimes discovered" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
           fi
 
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -763,7 +778,7 @@ jobs:
             fi
           done
 
-          if [[ $any_matrix -eq 0 ]]; then
+          if [[ $any_matrix -eq 0 && ! ( "${{ needs.build-and-discover.outputs.provider-subset }}" == "true" && "${{ needs.build-and-discover.outputs.all-providers-static-or-skipped }}" == "true" ) ]]; then
             echo "- ❌all provider matrix jobs were skipped" >> "$GITHUB_STEP_SUMMARY"
             failed=1
           fi

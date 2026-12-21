@@ -5,7 +5,7 @@ vx supports tools for AI and machine learning development, making it easy to set
 ## AI Coding Agents
 
 vx can install and run the mainstream AI coding agents directly, so `vx claude`,
-`vx codex` and `vx kimi` work without installing anything by hand.
+`vx codex`, `vx codebuddy` and `vx kimi` work without installing anything by hand.
 
 ```bash
 vx codex --version          # installs @openai/codex on first use, then runs it
@@ -18,6 +18,7 @@ you type is a vx runtime, and vx routes it to the package that ships it.
 
 | Command | Package | Ecosystem |
 |---------|---------|-----------|
+| `vx codebuddy` (`vx codebuddy-code`, `vx cbc`) | `@tencent-ai/codebuddy-code` | npm |
 | `vx claude` (`vx claude-code`) | `@anthropic-ai/claude-code` | npm |
 | `vx codex` | `@openai/codex` | npm |
 | `vx kimi` | `@moonshot-ai/kimi-code` | npm |
@@ -28,6 +29,16 @@ you type is a vx runtime, and vx routes it to the package that ships it.
 | `vx cline` | `cline` | npm |
 | `vx qwen` (`vx qwen-code`) | `@qwen-code/qwen-code` | npm |
 | `vx aider` | `aider-chat` | uvx (PyPI) |
+
+For a desktop or SDK integration, run `vx.exe codebuddy --version` as a separate
+install or health-check step. Once the package is installed, use the VX
+executable as the stable process entry and pass the agent command as its first
+argument, such as `vx.exe codebuddy <agent arguments>`. VX resolves the isolated
+package and injects its managed Node.js runtime while preserving the child
+process standard input, standard output, standard error, arguments, working
+directory and exit code. This path does not require a system Node.js installation
+or a shell profile. The first install reports progress on stdout, so it should
+finish before a protocol session starts.
 
 ### Making agents discoverable
 

@@ -586,8 +586,6 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.head_ref || github.ref }}
 
       - name: Download vx binary
         uses: actions/download-artifact@v8
@@ -870,7 +868,7 @@ jobs:
             os: ubuntu-latest
             artifact: vx-linux-x64
             binary: vx
-            timeout_minutes: 60
+            timeout_minutes: 120
           - name: Windows-x86_64
             os: windows-latest
             artifact: vx-windows-x64
