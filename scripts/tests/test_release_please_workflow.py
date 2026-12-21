@@ -19,6 +19,7 @@ class ReleasePleaseWorkflowTests(unittest.TestCase):
         self.assertIn("ref: ${{ github.sha }}", workflow)
         self.assertIn("scripts/validate_pr_title.py", workflow)
         self.assertIn("scripts/validate_release_pr.py", workflow)
+        self.assertIn("scripts/sync_cargo_lock_versions.py", workflow)
         self.assertIn(
             'post_status "$head_sha" "$title_state" "PR Title"', workflow
         )
@@ -48,6 +49,18 @@ class ReleasePleaseWorkflowTests(unittest.TestCase):
         self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", workflow)
         self.assertIn("scripts/validate_release_pr.py", workflow)
         self.assertNotIn("'Cargo.lock'\n            ];", workflow)
+
+    def test_push_workflow_syncs_cargo_lock_only_after_validation(self) -> None:
+        workflow = RELEASE_WORKFLOW.read_text(encoding="utf-8")
+
+        validate_index = workflow.index("scripts/validate_release_pr.py")
+        sync_index = workflow.index('synced_sha="$(sync_cargo_lock')
+        status_index = workflow.index('post_status "$head_sha" "$release_state" "CI Success"')
+
+        self.assertLess(validate_index, sync_index)
+        self.assertLess(sync_index, status_index)
+        self.assertIn("SYNC_GH_TOKEN:", workflow)
+        self.assertIn("contents/Cargo.lock", workflow)
 
 
 if __name__ == "__main__":

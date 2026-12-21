@@ -219,6 +219,7 @@ jobs:
           }}
         env:
           GH_TOKEN: ${{ github.token }}
+          SYNC_GH_TOKEN: ${{ secrets.PERSONAL_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
           RELEASE_PRS: ${{ steps.release.outputs.prs }}
         shell: bash
         run: |
@@ -253,6 +254,64 @@ jobs:
               --raw-field target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           }
 
+          sync_cargo_lock() {
+            local pr_head_ref="$1"
+            local pr_head_sha="$2"
+            local tmpdir
+            tmpdir="$(mktemp -d)"
+            trap 'rm -rf "$tmpdir"' RETURN
+
+            gh api "repos/${GITHUB_REPOSITORY}/contents/Cargo.toml?ref=${pr_head_sha}" \
+              --jq '.content' | base64 -d > "$tmpdir/Cargo.toml"
+
+            gh api "repos/${GITHUB_REPOSITORY}/contents/Cargo.lock?ref=${pr_head_sha}" \
+              > "$tmpdir/lock_meta.json"
+            local lock_sha
+            lock_sha="$(jq -er '.sha' "$tmpdir/lock_meta.json")"
+            jq -er '.content' "$tmpdir/lock_meta.json" | base64 -d > "$tmpdir/Cargo.lock.orig"
+            cp "$tmpdir/Cargo.lock.orig" "$tmpdir/Cargo.lock"
+
+            python3 scripts/sync_cargo_lock_versions.py \
+              --workspace-toml Cargo.toml \
+              --target-cargo-toml "$tmpdir/Cargo.toml" \
+              --lockfile "$tmpdir/Cargo.lock" >&2
+
+            if cmp -s "$tmpdir/Cargo.lock.orig" "$tmpdir/Cargo.lock"; then
+              printf '%s\n' "$pr_head_sha"
+              return 0
+            fi
+
+            local target_version
+            target_version="$(
+              python3 -c '
+          import sys
+          sys.path.insert(0, "scripts")
+          from sync_cargo_lock_versions import read_workspace_version
+          from pathlib import Path
+          print(read_workspace_version(Path(sys.argv[1]).read_text(encoding="utf-8")))
+          ' "$tmpdir/Cargo.toml"
+            )"
+
+            base64 -w 0 "$tmpdir/Cargo.lock" > "$tmpdir/Cargo.lock.b64"
+            jq -n \
+              --arg message "chore(release): sync Cargo.lock workspace versions to v${target_version}" \
+              --arg branch "$pr_head_ref" \
+              --arg sha "$lock_sha" \
+              --rawfile content "$tmpdir/Cargo.lock.b64" \
+              '{message: $message, branch: $branch, sha: $sha, content: $content}' \
+              > "$tmpdir/payload.json"
+
+            local new_sha
+            new_sha="$(
+              GH_TOKEN="$SYNC_GH_TOKEN" gh api --method PUT \
+                "repos/${GITHUB_REPOSITORY}/contents/Cargo.lock" \
+                --input "$tmpdir/payload.json" \
+                --jq '.commit.sha'
+            )"
+            echo "Synced Cargo.lock on ${pr_head_ref} -> ${new_sha}" >&2
+            printf '%s\n' "$new_sha"
+          }
+
           for number in "${pr_numbers[@]}"; do
             pull_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${number}")"
             title="$(jq -er '.title' <<< "$pull_json")"
@@ -265,6 +324,22 @@ jobs:
                 "repos/${GITHUB_REPOSITORY}/pulls/${number}/files?per_page=100" \
                 --jq '.[].filename'
             )
+
+            # Only synchronize Cargo.lock after confirming the PR matches the
+            # strict Release Please branch/author/file contract.
+            if python3 scripts/validate_release_pr.py \
+              --head-ref "$head_ref" \
+              --base-ref "$base_ref" \
+              --author "$author" \
+              -- "${files[@]}"; then
+              synced_sha="$(sync_cargo_lock "$head_ref" "$head_sha")"
+              if [ "$synced_sha" != "$head_sha" ]; then
+                head_sha="$synced_sha"
+                if ! printf '%s\n' "${files[@]}" | grep -qx 'Cargo.lock'; then
+                  files+=("Cargo.lock")
+                fi
+              fi
+            fi
 
             if python3 scripts/validate_pr_title.py "$title"; then
               title_state="success"
