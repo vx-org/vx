@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.9.41](https://github.com/vx-org/vx/compare/v0.9.40...v0.9.41) (2026-12-21)
+
+
+### Features
+
+* add renderdoc, tiled, and tracy Providers with DCC-MCP docs ([8d7874a](https://github.com/vx-org/vx/commit/8d7874a4a4fbe7d99262b931cebdf01bf89aefcc))
+* add tracy Provider ([866fb64](https://github.com/vx-org/vx/commit/866fb64e6615ad3f858faf4d5d2eb63259688488))
+
+
+### Bug Fixes
+
+* **release:** declare Rez descriptors for new providers and sync Cargo.lock ([f615c9a](https://github.com/vx-org/vx/commit/f615c9a4ddadfddb88a3660ede41b758ba2ec3bb))
+* verify pinned Rez asset digests ([7152107](https://github.com/vx-org/vx/commit/7152107ea1f9ab54993a0e03ebd1e3eca3ca82d3)), refs [#1242](https://github.com/vx-org/vx/issues/1242)
+* verify pinned Rez asset digests ([#1247](https://github.com/vx-org/vx/issues/1247)) ([7152107](https://github.com/vx-org/vx/commit/7152107ea1f9ab54993a0e03ebd1e3eca3ca82d3))
+
+
+### Documentation
+
+* **geo:** fix README links/badges and add llms.txt, robots.txt, sitemap, and structured GEO metadata ([#1245](https://github.com/vx-org/vx/issues/1245)) ([0f3d2b0](https://github.com/vx-org/vx/commit/0f3d2b049388615bd5e2b56d1f005639813b7f2f))
+
 ## [0.9.40](https://github.com/vx-org/vx/compare/v0.9.39...v0.9.40) (2026-12-17)
 
 
