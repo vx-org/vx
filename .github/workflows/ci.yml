@@ -539,11 +539,18 @@ jobs:
             target: x86_64-apple-darwin
             artifact: vx-macos-x64
             binary: vx
-          - name: macOS-ARM64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: vx-macos-arm64
-            binary: vx
+        # CI tests consume the x86_64 artifact. Keep the additional ARM64
+        # compile for platform-sensitive PRs and all non-PR build events.
+        include: ${{ fromJSON(
+          (github.event_name != 'pull_request' ||
+          needs.detect-changes.outputs.ci == 'true' ||
+          needs.detect-changes.outputs.audit == 'true' ||
+          needs.detect-changes.outputs.paths == 'true' ||
+          needs.detect-changes.outputs.runtime == 'true' ||
+          needs.detect-changes.outputs.installer == 'true' ||
+          needs.detect-changes.outputs.providers == 'true') &&
+          '[{"platform":{"name":"macOS-ARM64","os":"macos-latest","target":"aarch64-apple-darwin","artifact":"vx-macos-arm64","binary":"vx"}}]' ||
+          '[]') }}
 
     steps:
       - uses: actions/checkout@v7
