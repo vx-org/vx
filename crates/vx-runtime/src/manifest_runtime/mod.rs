@@ -1552,8 +1552,9 @@ impl Runtime for ManifestDrivenRuntime {
                 }
 
                 if request.checksum_url.is_some() || request.index_url.is_some() {
-                    let receipt_path =
-                        request.repository.join(integrity::REZ_ARTIFACT_RECEIPT_FILE);
+                    let receipt_path = request
+                        .repository
+                        .join(integrity::REZ_ARTIFACT_RECEIPT_FILE);
                     let receipt = std::fs::read_to_string(&receipt_path).map_err(|error| {
                         anyhow::anyhow!(
                             "verified artifact receipt is required before Rez activation at {}: {error}",
@@ -1574,24 +1575,25 @@ impl Runtime for ManifestDrivenRuntime {
 
                 let environment =
                     activate_rez_bundles(std::slice::from_ref(&request), ctx.env.clone()).await?;
-            let executable = resolve_on_environment_path(&request.program, &environment)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Rez bundle program was not found: {}",
-                        request.program.display()
-                    )
-                })?;
-            return Ok(crate::ExecutionPrep {
-                executable_override: Some(executable),
-                env_vars: environment,
-                command_prefix: self.command_prefix.clone(),
-                proxy_ready: true,
-                message: Some(format!(
-                    "Using {} {} from an immutable Rez bundle",
-                    self.name, version
-                )),
-                ..Default::default()
-            });
+                let executable = resolve_on_environment_path(&request.program, &environment)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Rez bundle program was not found: {}",
+                            request.program.display()
+                        )
+                    })?;
+                return Ok(crate::ExecutionPrep {
+                    executable_override: Some(executable),
+                    env_vars: environment,
+                    command_prefix: self.command_prefix.clone(),
+                    proxy_ready: true,
+                    message: Some(format!(
+                        "Using {} {} from an immutable Rez bundle",
+                        self.name, version
+                    )),
+                    ..Default::default()
+                });
+            }
         }
 
         if let Some(ref parent) = self.bundled_with {
