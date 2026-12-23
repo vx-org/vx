@@ -10,9 +10,8 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use vx_runtime::{
-    ExecutionContext, HttpClient, Installer, ManifestDrivenRuntime, ProviderSource,
-    RealCommandExecutor, RealFileSystem, RealPathProvider, RezBundleRequest, Runtime,
-    RuntimeContext,
+    ExecutionContext, FileSystem, HttpClient, Installer, ManifestDrivenRuntime, ProviderSource,
+    RealCommandExecutor, RealPathProvider, RezBundleRequest, Runtime, RuntimeContext,
 };
 
 struct NoopHttpClient;
@@ -41,6 +40,83 @@ impl HttpClient for NoopHttpClient {
     }
 }
 
+struct ReceiptFileSystem;
+
+impl FileSystem for ReceiptFileSystem {
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
+
+    fn is_file(&self, path: &Path) -> bool {
+        path.is_file()
+    }
+
+    fn create_dir_all(&self, path: &Path) -> Result<()> {
+        fs::create_dir_all(path).map_err(Into::into)
+    }
+
+    fn remove_dir_all(&self, path: &Path) -> Result<()> {
+        fs::remove_dir_all(path).map_err(Into::into)
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<()> {
+        fs::remove_file(path).map_err(Into::into)
+    }
+
+    fn read_dir(&self, path: &Path) -> Result<Vec<PathBuf>> {
+        fs::read_dir(path)?
+            .map(|entry| entry.map(|e| e.path()))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    fn read_to_string(&self, path: &Path) -> Result<String> {
+        fs::read_to_string(path).map_err(Into::into)
+    }
+
+    fn read(&self, path: &Path) -> Result<Vec<u8>> {
+        fs::read(path).map_err(Into::into)
+    }
+
+    fn write(&self, path: &Path, content: &str) -> Result<()> {
+        fs::write(path, content).map_err(Into::into)
+    }
+
+    fn write_bytes(&self, path: &Path, content: &[u8]) -> Result<()> {
+        fs::write(path, content).map_err(Into::into)
+    }
+
+    fn copy(&self, from: &Path, to: &Path) -> Result<()> {
+        fs::copy(from, to).map(|_| ()).map_err(Into::into)
+    }
+
+    fn hard_link(&self, src: &Path, dst: &Path) -> Result<()> {
+        fs::hard_link(src, dst).map_err(Into::into)
+    }
+
+    fn symlink(&self, src: &Path, dst: &Path) -> Result<()> {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(src, dst)?;
+        #[cfg(windows)]
+        if src.is_dir() {
+            std::os::windows::fs::symlink_dir(src, dst)?;
+        } else {
+            std::os::windows::fs::symlink_file(src, dst)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn set_permissions(&self, path: &Path, mode: u32) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(Into::into)
+    }
+}
+
 struct NoopInstaller;
 
 #[async_trait]
@@ -58,7 +134,7 @@ fn runtime_context(base: &Path) -> RuntimeContext {
     RuntimeContext::new(
         Arc::new(RealPathProvider::with_base_dir(base)),
         Arc::new(NoopHttpClient),
-        Arc::new(RealFileSystem::new()),
+        Arc::new(ReceiptFileSystem),
         Arc::new(NoopInstaller),
     )
 }
@@ -132,6 +208,13 @@ impl BundleFixture {
         fs::create_dir_all(&repository).expect("bundle directory should be created");
         Self {
             _temporary: temporary,
+            repository,
+        }
+    }
+
+    fn at(repository: PathBuf) -> Self {
+        Self {
+            _temporary: tempfile::tempdir().expect("temporary directory should be created"),
             repository,
         }
     }
@@ -482,4 +565,159 @@ fn project_activation_propagates_missing_requirements() {
         HashMap::new(),
     ));
     assert!(result.is_err());
+}
+
+fn verified_bundle_request(repository: &Path) -> RezBundleRequest {
+    RezBundleRequest::new(
+        repository,
+        ["tool-1.0.0"],
+        host_platform(),
+        host_architecture(),
+        "vx-rez-runtime-test-tool",
+    )
+    .with_integrity_urls(
+        Some("https://assets.example.test/tool.sha256".to_string()),
+        Some("https://assets.example.test/index.json".to_string()),
+    )
+}
+
+fn valid_rez_receipt() -> String {
+    serde_json::json!({
+        "schema_version": 1,
+        "sha256": "a".repeat(64),
+        "checksum_url": "https://assets.example.test/tool.sha256",
+        "index_url": "https://assets.example.test/index.json"
+    })
+    .to_string()
+}
+
+#[test]
+fn project_activation_gates_on_verified_rez_receipt() {
+    let fixture = BundleFixture::new();
+    fixture.write_host_packages();
+    fixture.write_package(
+        "tool",
+        "1.0.0",
+        "def commands():\n    env.PATH.prepend(\"{root}/bin\")\n",
+    );
+    let receipt_path = fixture
+        .repository()
+        .join(vx_runtime::manifest_runtime::integrity::REZ_ARTIFACT_RECEIPT_FILE);
+    let bundle = verified_bundle_request(fixture.repository());
+
+    // Missing receipt must block project activation even with valid packages.
+    assert!(
+        tokio_test::block_on(vx_runtime::manifest_runtime::activate_rez_bundles(
+            std::slice::from_ref(&bundle),
+            HashMap::new(),
+        ))
+        .is_err(),
+        "a missing verified receipt must block project activation"
+    );
+
+    // A receipt with a mismatched contract must also block activation.
+    fs::write(
+        &receipt_path,
+        r#"{"schema_version":1,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","checksum_url":"https://assets.example.test/wrong.sha256","index_url":"https://assets.example.test/index.json"}"#,
+    )
+    .unwrap();
+    assert!(
+        tokio_test::block_on(vx_runtime::manifest_runtime::activate_rez_bundles(
+            std::slice::from_ref(&bundle),
+            HashMap::new(),
+        ))
+        .is_err(),
+        "a mismatched verified receipt must block project activation"
+    );
+
+    // A matching receipt unlocks activation.
+    fs::write(&receipt_path, valid_rez_receipt()).unwrap();
+    let env = tokio_test::block_on(vx_runtime::manifest_runtime::activate_rez_bundles(
+        &[bundle],
+        HashMap::new(),
+    ))
+    .expect("a matching verified receipt allows project activation");
+    assert!(env["REZ_USED_RESOLVE"].contains("tool-1.0.0"));
+}
+
+#[test]
+fn installed_rez_bundle_gates_on_verified_rez_receipt() {
+    let temporary = tempfile::tempdir().expect("temporary directory should be created");
+    let store = temporary
+        .path()
+        .join("store")
+        .join("tool-rez")
+        .join("1.0.0");
+    let repository = store.join("bundle");
+    fs::create_dir_all(&repository).expect("bundle repository should be created");
+    let fixture = BundleFixture::at(repository);
+    fixture.write_host_packages();
+    fixture.write_package(
+        "tool",
+        "1.0.0",
+        "def commands():\n    env.PATH.prepend(\"{root}/bin\")\n",
+    );
+    let package = fixture
+        .repository()
+        .join("tool")
+        .join("1.0.0")
+        .join("package.py");
+    let receipt_path = fixture
+        .repository()
+        .join(vx_runtime::manifest_runtime::integrity::REZ_ARTIFACT_RECEIPT_FILE);
+
+    let runtime = ManifestDrivenRuntime::new("tool", "test", ProviderSource::BuiltIn)
+        .with_store_name("tool-rez")
+        .with_rez_bundle(move |version| {
+            Box::pin(async move {
+                Ok(Some(
+                    RezBundleRequest::new(
+                        "bundle",
+                        [format!("tool-{version}")],
+                        host_platform(),
+                        host_architecture(),
+                        "vx-rez-runtime-test-tool",
+                    )
+                    .with_required_package_path("tool/1.0.0/package.py")
+                    .with_integrity_urls(
+                        Some("https://assets.example.test/tool.sha256".to_string()),
+                        Some("https://assets.example.test/index.json".to_string()),
+                    ),
+                ))
+            })
+        });
+    let context = runtime_context(temporary.path());
+
+    assert!(
+        tokio_test::block_on(runtime.installed_rez_bundle("1.0.0", &context)).is_err(),
+        "installed_rez_bundle must reject an unverified bundle"
+    );
+    assert!(package.is_file());
+
+    fs::write(
+        &receipt_path,
+        r#"{"schema_version":1,"sha256":"0000000000000000000000000000000000000000000000000000000000000000","checksum_url":"https://assets.example.test/wrong.sha256","index_url":"https://assets.example.test/index.json"}"#,
+    )
+    .unwrap();
+    assert!(
+        tokio_test::block_on(runtime.installed_rez_bundle("1.0.0", &context)).is_err(),
+        "installed_rez_bundle must reject a contract-mismatched receipt: {}",
+        fs::read_to_string(&receipt_path).unwrap()
+    );
+
+    fs::write(&receipt_path, valid_rez_receipt()).unwrap();
+    assert_eq!(
+        fs::read_to_string(&receipt_path).unwrap(),
+        valid_rez_receipt(),
+        "receipt should be written to the repository"
+    );
+    assert_eq!(
+        context.paths.version_store_dir("tool-rez", "1.0.0"),
+        store,
+        "context should resolve the runtime store"
+    );
+    let bundle = tokio_test::block_on(runtime.installed_rez_bundle("1.0.0", &context))
+        .expect("an installed verified bundle should resolve")
+        .expect("a verified bundle with its payload present must be returned");
+    assert_eq!(bundle.repository, fixture.repository());
 }

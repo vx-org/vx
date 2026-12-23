@@ -493,6 +493,24 @@ pub async fn activate_rez_bundles(
                 bundle.platform == target.platform && bundle.architecture == target.architecture,
                 "project Rez bundles require different target platforms"
             );
+            if bundle.checksum_url.is_some() || bundle.index_url.is_some() {
+                let receipt_path = bundle.repository.join(integrity::REZ_ARTIFACT_RECEIPT_FILE);
+                let receipt = std::fs::read_to_string(&receipt_path).map_err(|error| {
+                    anyhow::anyhow!(
+                        "verified artifact receipt is required before Rez activation at {}: {error}",
+                        receipt_path.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    integrity::receipt_matches_contract(
+                        &receipt,
+                        None,
+                        bundle.checksum_url.as_deref(),
+                        bundle.index_url.as_deref(),
+                    ),
+                    "verified artifact receipt does not match the Rez asset integrity contract"
+                );
+            }
             if !repositories.contains(&bundle.repository) {
                 repositories.push(bundle.repository.clone());
             }
@@ -530,6 +548,7 @@ pub type RezBundleFn = Arc<
 /// must be found through that environment rather than the ambient process
 /// `PATH`. A program that is already absolute is accepted as-is after it is
 /// confirmed to exist, which keeps provider-declared payload paths working.
+#[cfg(feature = "rez-bundles")]
 fn resolve_on_environment_path(
     program: &Path,
     environment: &HashMap<String, String>,
@@ -1499,6 +1518,26 @@ impl Runtime for ManifestDrivenRuntime {
             );
             return Ok(None);
         }
+        if request.checksum_url.is_some() || request.index_url.is_some() {
+            let receipt_path = request
+                .repository
+                .join(integrity::REZ_ARTIFACT_RECEIPT_FILE);
+            let Ok(receipt) = context.fs.read_to_string(&receipt_path) else {
+                anyhow::bail!(
+                    "verified artifact receipt is required before Rez activation at {}: missing or unreadable",
+                    receipt_path.display()
+                );
+            };
+            anyhow::ensure!(
+                integrity::receipt_matches_contract(
+                    &receipt,
+                    None,
+                    request.checksum_url.as_deref(),
+                    request.index_url.as_deref(),
+                ),
+                "verified artifact receipt does not match the Rez asset integrity contract"
+            );
+        }
         Ok(Some(request))
     }
 
@@ -1507,6 +1546,7 @@ impl Runtime for ManifestDrivenRuntime {
         version: &str,
         ctx: &crate::ExecutionContext,
     ) -> Result<crate::ExecutionPrep> {
+        #[cfg_attr(not(feature = "rez-bundles"), allow(unused_mut))]
         if let Some(ref rez_bundle_fn) = self.rez_bundle_fn
             && let Some(mut request) = rez_bundle_fn(version.to_string()).await?
         {
@@ -1549,28 +1589,6 @@ impl Runtime for ManifestDrivenRuntime {
                         required.display()
                     );
                     return Ok(crate::ExecutionPrep::default());
-                }
-
-                if request.checksum_url.is_some() || request.index_url.is_some() {
-                    let receipt_path = request
-                        .repository
-                        .join(integrity::REZ_ARTIFACT_RECEIPT_FILE);
-                    let receipt = std::fs::read_to_string(&receipt_path).map_err(|error| {
-                        anyhow::anyhow!(
-                            "verified artifact receipt is required before Rez activation at {}: {error}",
-                            receipt_path.display()
-                        )
-                    })?;
-                    if !integrity::receipt_matches_contract(
-                        &receipt,
-                        None,
-                        request.checksum_url.as_deref(),
-                        request.index_url.as_deref(),
-                    ) {
-                        return Err(anyhow::anyhow!(
-                            "verified artifact receipt does not match the Rez asset integrity contract"
-                        ));
-                    }
                 }
 
                 let environment =
