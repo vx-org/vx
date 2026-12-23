@@ -252,13 +252,16 @@ impl<'a> Stage<ExecutionPlan, ExecutionPlan> for EnsureStage<'a> {
                     plan.primary.name, version
                 );
 
-                // Ensure the parent runtime is installed.
-                // It should already be in plan.dependencies, but as a safety net
-                // we call ensure_proxy_runtime_installed which is a no-op if
-                // the parent is already present.
-                if let Err(e) = install_mgr
-                    .ensure_proxy_runtime_installed(&plan.primary.name, &version)
-                    .await
+                // Ensure the parent runtime is installed when auto-install is
+                // enabled. In offline / auto-install-disabled mode the parent
+                // must already be present in plan.dependencies; calling
+                // ensure_proxy_runtime_installed() here would resolve versions
+                // online before checking the store. PrepareStage locates the
+                // bundled executable from the installed parent.
+                if plan.config.auto_install
+                    && let Err(e) = install_mgr
+                        .ensure_proxy_runtime_installed(&plan.primary.name, &version)
+                        .await
                 {
                     debug!(
                         "[EnsureStage] Failed to ensure parent for bundled {}: {}",
