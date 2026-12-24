@@ -1,13 +1,14 @@
 """Keep native installer regression coverage connected to the required CI gate."""
 
+import json
 import os
-from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
@@ -23,16 +24,63 @@ def job_body(name: str) -> str:
     return match.group(1)
 
 
+MACOS_LABEL = "ci:macos"
+LABEL_CONDITION = (
+    "(github.event_name != 'pull_request' || "
+    f"contains(github.event.pull_request.labels.*.name, '{MACOS_LABEL}'))"
+)
+
+
+def platform_matrix(job: str) -> tuple[list[dict], list[dict]]:
+    """Return the full and default-PR platform lists from a label-gated matrix."""
+    match = re.search(r"^        platform: \$\{\{ fromJSON\((.*?)\) \}\}$", job, re.MULTILINE)
+    if match is None:
+        raise AssertionError("Missing label-gated platform matrix")
+    all_json, pr_json = re.fullmatch(
+        re.escape(LABEL_CONDITION) + r" && '(\[.*?\])' \|\| '(\[.*?\])'",
+        match.group(1),
+    ).groups()
+    return json.loads(all_json), json.loads(pr_json)
+
+
 class InstallerExtendedFormatsWorkflowTests(unittest.TestCase):
     def test_native_matrix_covers_all_supported_operating_systems(self) -> None:
         job = job_body(INSTALLER_JOB)
-        self.assertEqual(re.findall(r"^            os: (.+)$", job, re.MULTILINE),
+        all_platforms, default_pr_platforms = platform_matrix(job)
+        self.assertEqual([entry["os"] for entry in all_platforms],
                          ["ubuntu-latest", "windows-latest", "macos-latest"])
+        self.assertEqual([entry["os"] for entry in default_pr_platforms],
+                         ["ubuntu-latest", "windows-latest"])
         self.assertIn("runs-on: ${{ matrix.platform.os }}", job)
         self.assertIn("fail-fast: false", job)
         self.assertIn("needs: [detect-changes, build-vx]", job)
         self.assertIn("if: needs.detect-changes.outputs.should_test == 'true'", job)
         self.assertIn("name: ${{ matrix.platform.artifact }}", job)
+
+    def test_macos_lanes_are_gated_by_pr_label(self) -> None:
+        for name, expected_os in (
+            ("build-vx", ["ubuntu-latest", "windows-latest", "macos-latest", "macos-latest"]),
+            ("test-targeted", ["ubuntu-latest", "windows-latest", "macos-latest"]),
+            ("test-full", ["ubuntu-latest", "windows-latest", "macos-latest"]),
+            (INSTALLER_JOB, ["ubuntu-latest", "windows-latest", "macos-latest"]),
+        ):
+            with self.subTest(job=name):
+                all_platforms, default_pr_platforms = platform_matrix(job_body(name))
+                self.assertEqual([entry["os"] for entry in all_platforms], expected_os)
+                self.assertEqual([entry["os"] for entry in default_pr_platforms],
+                                 ["ubuntu-latest", "windows-latest"])
+                self.assertEqual(
+                    default_pr_platforms,
+                    [entry for entry in all_platforms if entry["os"] != "macos-latest"],
+                )
+
+        # Preserve numeric timeouts: GitHub Actions compares `timeout-minutes`
+        # numerically, and string values are rejected at workflow parse time.
+        for name in ("test-targeted", "test-full"):
+            with self.subTest(job=name):
+                all_platforms, default_pr_platforms = platform_matrix(job_body(name))
+                for entry in all_platforms + default_pr_platforms:
+                    self.assertIsInstance(entry["timeout_minutes"], int)
 
     def test_real_regressions_are_feature_enabled_and_cannot_silently_skip(self) -> None:
         job = job_body(INSTALLER_JOB)
@@ -86,10 +134,21 @@ class InstallerExtendedFormatsWorkflowTests(unittest.TestCase):
         }
         script = re.sub(r"\$\{\{\s*(.*?)\s*\}\}",
                         lambda match: values.get(match.group(1), "success"), script)
+        # On Windows, the MSYS bash launcher can strip inherited variables from
+        # a Windows-born child environment; invoking bash.exe directly keeps
+        # GITHUB_STEP_SUMMARY visible to the gate script.
+        bash = shutil.which("bash") or "bash"
+        if os.name == "nt" and Path(bash).name.lower() == "bash":
+            for root in os.environ.get("PATH", "").split(os.pathsep):
+                candidate = Path(root) / "bash.exe"
+                if candidate.is_file():
+                    bash = str(candidate)
+                    break
         with tempfile.TemporaryDirectory() as directory:
+            summary = (Path(directory) / "summary").as_posix()
             return subprocess.run(
-                ["bash", "-e", "-c", script], check=False, capture_output=True, text=True,
-                env={**os.environ, "GITHUB_STEP_SUMMARY": str(Path(directory) / "summary")},
+                [bash, "-e", "-c", script], check=False, capture_output=True, text=True,
+                env={**os.environ, "GITHUB_STEP_SUMMARY": summary},
             )
 
     def test_selected_installer_regressions_require_success(self) -> None:
