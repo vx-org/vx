@@ -523,27 +523,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - name: Linux-x86_64
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact: vx-linux-x64
-            binary: vx
-          - name: Windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: vx-windows-x64
-            binary: vx.exe
-          - name: macOS-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            artifact: vx-macos-x64
-            binary: vx
-          - name: macOS-ARM64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: vx-macos-arm64
-            binary: vx
+        platform: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '[{"name":"Linux-x86_64","os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","artifact":"vx-linux-x64","binary":"vx"},{"name":"Windows-x86_64","os":"windows-latest","target":"x86_64-pc-windows-msvc","artifact":"vx-windows-x64","binary":"vx.exe"},{"name":"macOS-x86_64","os":"macos-latest","target":"x86_64-apple-darwin","artifact":"vx-macos-x64","binary":"vx"},{"name":"macOS-ARM64","os":"macos-latest","target":"aarch64-apple-darwin","artifact":"vx-macos-arm64","binary":"vx"}]' || '[{"name":"Linux-x86_64","os":"ubuntu-latest","target":"x86_64-unknown-linux-gnu","artifact":"vx-linux-x64","binary":"vx"},{"name":"Windows-x86_64","os":"windows-latest","target":"x86_64-pc-windows-msvc","artifact":"vx-windows-x64","binary":"vx.exe"}]') }}
 
     steps:
       - uses: actions/checkout@v7
@@ -706,22 +686,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - name: Linux-x86_64
-            os: ubuntu-latest
-            artifact: vx-linux-x64
-            binary: vx
-            timeout_minutes: 25
-          - name: Windows-x86_64
-            os: windows-latest
-            artifact: vx-windows-x64
-            binary: vx.exe
-            timeout_minutes: 60
-          - name: macOS-x86_64
-            os: macos-latest
-            artifact: vx-macos-x64
-            binary: vx
-            timeout_minutes: 30
+        platform: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '[{"name":"Linux-x86_64","os":"ubuntu-latest","artifact":"vx-linux-x64","binary":"vx","timeout_minutes":25},{"name":"Windows-x86_64","os":"windows-latest","artifact":"vx-windows-x64","binary":"vx.exe","timeout_minutes":60},{"name":"macOS-x86_64","os":"macos-latest","artifact":"vx-macos-x64","binary":"vx","timeout_minutes":30}]' || '[{"name":"Linux-x86_64","os":"ubuntu-latest","artifact":"vx-linux-x64","binary":"vx","timeout_minutes":25},{"name":"Windows-x86_64","os":"windows-latest","artifact":"vx-windows-x64","binary":"vx.exe","timeout_minutes":60}]') }}
 
     steps:
       - uses: actions/checkout@v7
@@ -858,32 +823,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          # Retries on the network-dependent E2E groups spend wall-clock on a
-          # later attempt, so keep headroom over the observed runtime. Measured
-          # on the Windows full job of PR #1155 (CI run 35526018102, head
-          # 2b591680, 2026-09-20; nextest from its `Summary [3712.823s]` line,
-          # job wall-clock from the run's job timings): nextest 3712.823s
-          # (61.9m) / whole job 1h20m20s (80.3m), against a 120m budget -
-          # ~40m of headroom, ~33% of the budget, since a flaking test adds up
-          # to 2 x 360s (12m). Roughly three flaking tests would exhaust it.
-          # Drifts with suite size and grouping: re-measure from a Windows
-          # full job before relying on these numbers.
-          - name: Linux-x86_64
-            os: ubuntu-latest
-            artifact: vx-linux-x64
-            binary: vx
-            timeout_minutes: 60
-          - name: Windows-x86_64
-            os: windows-latest
-            artifact: vx-windows-x64
-            binary: vx.exe
-            timeout_minutes: 120
-          - name: macOS-x86_64
-            os: macos-latest
-            artifact: vx-macos-x64
-            binary: vx
-            timeout_minutes: 60
+        # Retries on the network-dependent E2E groups spend wall-clock on a
+        # later attempt, so keep headroom over the observed runtime. Measured
+        # on the Windows full job of PR #1155 (CI run 35526018102, head
+        # 2b591680, 2026-09-20; nextest from its `Summary [3712.823s]` line,
+        # job wall-clock from the run's job timings): nextest 3712.823s
+        # (61.9m) / whole job 1h20m20s (80.3m), against a 120m budget -
+        # ~40m of headroom, ~33% of the budget, since a flaking test adds up
+        # to 2 x 360s (12m). Roughly three flaking tests would exhaust it.
+        # Drifts with suite size and grouping: re-measure from a Windows
+        # full job before relying on these numbers.
+        platform: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '[{"name":"Linux-x86_64","os":"ubuntu-latest","artifact":"vx-linux-x64","binary":"vx","timeout_minutes":60},{"name":"Windows-x86_64","os":"windows-latest","artifact":"vx-windows-x64","binary":"vx.exe","timeout_minutes":120},{"name":"macOS-x86_64","os":"macos-latest","artifact":"vx-macos-x64","binary":"vx","timeout_minutes":60}]' || '[{"name":"Linux-x86_64","os":"ubuntu-latest","artifact":"vx-linux-x64","binary":"vx","timeout_minutes":60},{"name":"Windows-x86_64","os":"windows-latest","artifact":"vx-windows-x64","binary":"vx.exe","timeout_minutes":120}]') }}
 
     steps:
       - uses: actions/checkout@v7
@@ -973,19 +923,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - name: Linux
-            os: ubuntu-latest
-            artifact: vx-linux-x64
-            binary: vx
-          - name: Windows
-            os: windows-latest
-            artifact: vx-windows-x64
-            binary: vx.exe
-          - name: macOS
-            os: macos-latest
-            artifact: vx-macos-x64
-            binary: vx
+        platform: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '[{"name":"Linux","os":"ubuntu-latest","artifact":"vx-linux-x64","binary":"vx"},{"name":"Windows","os":"windows-latest","artifact":"vx-windows-x64","binary":"vx.exe"},{"name":"macOS","os":"macos-latest","artifact":"vx-macos-x64","binary":"vx"}]' || '[{"name":"Linux","os":"ubuntu-latest","artifact":"vx-linux-x64","binary":"vx"},{"name":"Windows","os":"windows-latest","artifact":"vx-windows-x64","binary":"vx.exe"}]') }}
 
     steps:
       - uses: actions/checkout@v7
