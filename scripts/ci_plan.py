@@ -27,6 +27,16 @@ PROVIDER_ENGINE = {
     "vx-runtime", "vx-runtime-http", "vx-installer", "vx-starlark",
     "vx-star-metadata", "vx-manifest",
 }
+ACTION_ENGINE = {"vx-runtime", "vx-resolver", "vx-installer"}
+DOCKER_ENGINE = {
+    "vx", "vx-cli", "vx-runtime", "vx-resolver", "vx-installer",
+    "vx-starlark", "vx-paths",
+}
+BENCHMARK_ENGINE = {"vx", "vx-cli", "vx-args", "vx-config", "vx-setup", "vx-resolver"}
+SHARED_RUST_BUILD = {
+    "Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml",
+    "build.rs", "scripts/ci_plan.py",
+}
 ACTION_TOOLS = {"node", "uv", "go", "bun", "just", "python"}
 
 
@@ -101,26 +111,36 @@ def plan(paths: set[str] | None, *, main_push: bool = False) -> dict:
         or p.endswith(("/Cargo.toml", "/build.rs"))
         for p in code - {".cargo/audit.toml"}
     )
-    sources, tests, providers = set(), set(), set()
+    sources, rust_sources, tests, providers = set(), set(), set(), set()
     for path in code:
         parts = path.split("/")
         if path.startswith("crates/vx-providers/"):
             # Embedded manifests are inputs to vx-cli, not Cargo packages.
             sources.add("vx-cli")
             providers.add(parts[2])
+        elif path.startswith("skills/"):
+            # Built-in skills are embedded in vx-cli via include_str!.
+            sources.add("vx-cli")
         elif path.startswith("crates/"):
-            (tests if parts[2:3] == ["tests"] else sources).add(parts[1])
+            if parts[2:3] == ["tests"]:
+                tests.add(parts[1])
+            else:
+                sources.add(parts[1])
+                rust_sources.add(parts[1])
         elif path.startswith("src/"):
             sources.add("vx")
+            rust_sources.add("vx")
         elif path.startswith(("tests/", "examples/")) or re.fullmatch(r"install.*\.(sh|ps1)", path):
             tests.add("vx")
         elif path.endswith((".rs", ".star")):
             full = True
 
-    packages = set()
+    packages, rust_affected = set(), set()
+    graph_failed = False
     if (sources or tests) and not full:
         try:
             packages = affected_packages(sources) | tests
+            rust_affected = affected_packages(rust_sources) if rust_sources else set()
             if not all(re.fullmatch(r"vx(?:-[a-z0-9-]+)?", name) and
                        (name == "vx" or (ROOT / "crates" / name / "Cargo.toml").is_file())
                        for name in packages):
@@ -128,31 +148,47 @@ def plan(paths: set[str] | None, *, main_push: bool = False) -> dict:
         except (OSError, KeyError, ValueError, TypeError, IndexError) as error:
             print(f"Using workspace tests: {error}")
             full = True
+            graph_failed = True
 
+    # Companion workflows share the planner, Rust toolchain setup and workspace
+    # build graph; propagate those without letting embedded assets drag unrelated
+    # companions in via vx-cli.
+    shared_rust_ci = fallback or graph_failed or bool(code & SHARED_RUST_BUILD) or any(
+        p.startswith((".cargo/", ".github/actions/setup-rust-sccache/", "crates/workspace-hack/"))
+        or p.endswith(("/Cargo.toml", "/build.rs"))
+        for p in code - {".cargo/audit.toml"}
+    ) or any(p.endswith((".rs", ".star")) and not p.startswith(
+        ("crates/", "src/", "tests/", "examples/")
+    ) for p in code)
     native = full or bool(packages)
     windows_only = bool(code) and not full and all(
         p.startswith("crates/vx-msbuild-bridge/") or p == "crates/vx-paths/src/windows.rs"
         for p in code
     )
-    provider_engine = fallback or bool(sources & PROVIDER_ENGINE or code & PROVIDER_INPUTS)
+    provider_engine = shared_rust_ci or bool(
+        rust_affected & PROVIDER_ENGINE or code & PROVIDER_INPUTS
+    )
     subset = bool(providers) and not provider_engine and all(
         re.fullmatch(r"[a-zA-Z0-9_.+-]+", name)
         and (ROOT / "crates/vx-providers" / name / "provider.star").is_file()
         for name in providers
     )
     # Image and Action smoke tests exercise specific installed runtimes.
-    action = bool(code & {"action.yml", "install.sh", "install.ps1", ".github/workflows/test-action.yml"}
-                  or sources & {"vx-runtime", "vx-resolver", "vx-installer"}
-                  or providers & ACTION_TOOLS)
-    docker = bool(code & {"Dockerfile", ".github/workflows/test-docker.yml", "vx.toml", "vx.lock",
-                          "Cargo.toml", "Cargo.lock"} or any(p.startswith("pkg/docker/") for p in code)
-                  or providers & {"node", "uv", "python", "hadolint"}
-                  or any(p.startswith(("src/", "crates/vx-cli/")) and "/tests/" not in p for p in code)
-                  or sources & {"vx-runtime", "vx-resolver", "vx-installer", "vx-starlark", "vx-paths"})
-    benchmark = bool(code & {"Cargo.toml", "Cargo.lock", "tests/e2e_benchmark_tests.rs",
-                             ".github/workflows/benchmark.yml"}
-                     or sources & {"vx", "vx-args", "vx-config", "vx-setup", "vx-resolver"}
-                     or any(p.startswith("crates/vx-cli/src/") for p in code))
+    action = shared_rust_ci or bool(
+        code & {"action.yml", "install.sh", "install.ps1", ".github/workflows/test-action.yml"}
+        or rust_affected & ACTION_ENGINE
+        or providers & ACTION_TOOLS
+    )
+    docker = shared_rust_ci or bool(
+        code & {"Dockerfile", ".github/workflows/test-docker.yml", "vx.toml", "vx.lock"}
+        or any(p.startswith("pkg/docker/") for p in code)
+        or providers & {"node", "uv", "python", "hadolint"}
+        or rust_affected & DOCKER_ENGINE
+    )
+    benchmark = shared_rust_ci or bool(
+        code & {"tests/e2e_benchmark_tests.rs", ".github/workflows/benchmark.yml"}
+        or rust_affected & BENCHMARK_ENGINE
+    )
     return {
         "should_build": native,
         "should_test": native,
@@ -165,8 +201,8 @@ def plan(paths: set[str] | None, *, main_push: bool = False) -> dict:
         "site": fallback or (site and not main_push),
         "codeql": native,
         "docker": fallback or (docker and not windows_only),
-        "action": fallback or action,
-        "benchmark": fallback or benchmark,
+        "action": action,
+        "benchmark": benchmark,
         "provider_e2e": provider_engine or bool(providers),
         "provider_subset": subset,
         "changed_providers": ",".join(sorted(providers)) if subset else "",

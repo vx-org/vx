@@ -46,6 +46,63 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(mixed, {**ci.plan({code}), "docs": True, "site": True})
         self.assertTrue(mixed["benchmark"])
 
+    def test_embedded_skills_select_vx_cli_without_unrelated_companions(self):
+        for path in ("skills/vx-usage/SKILL.md", "skills/worktrunk/SKILL.md"):
+            with self.subTest(path=path):
+                route = ci.plan({path})
+                self.assertTrue(route["should_build"] and route["should_test"])
+                self.assertEqual(route["test_packages"], "-p vx -p vx-cli")
+                self.assertTrue(route["cross"] and route["codeql"])
+                for key in ("docs", "site", "provider_e2e", "action", "docker", "benchmark"):
+                    self.assertFalse(route[key], key)
+        doc_route = ci.plan({"skills/README.md"})
+        self.assertTrue(doc_route.pop("docs"))
+        self.assertFalse(any(doc_route.values()), doc_route)
+
+    def test_transitive_rust_changes_route_companions_without_provider_bleed(self):
+        for path in (
+            "crates/vx-runtime-core/src/lib.rs",
+            "crates/vx-versions/src/lib.rs",
+            "crates/vx-cache/src/lib.rs",
+        ):
+            with self.subTest(path=path):
+                route = ci.plan({path})
+                for key in ("provider_e2e", "action", "docker", "benchmark"):
+                    self.assertTrue(route[key], key)
+                self.assertFalse(route["provider_subset"])
+        ripgrep = ci.plan({"crates/vx-providers/ripgrep/provider.star"})
+        self.assertTrue(ripgrep["provider_e2e"] and ripgrep["provider_subset"])
+        self.assertEqual(ripgrep["changed_providers"], "ripgrep")
+        for key in ("action", "docker", "benchmark"):
+            self.assertFalse(ripgrep[key], key)
+        node = ci.plan({"crates/vx-providers/node/provider.star"})
+        self.assertFalse(node["benchmark"])
+
+    def test_shared_planner_and_rust_ci_inputs_trigger_companions(self):
+        for path in (
+            "scripts/ci_plan.py",
+            ".github/actions/setup-rust-sccache/action.yml",
+            "Cargo.lock",
+            "crates/vx-args/Cargo.toml",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+            "crates/vx-unknown/src/lib.rs",
+        ):
+            with self.subTest(path=path):
+                route = ci.plan({path})
+                self.assertEqual(route["test_packages"], "--workspace")
+                for key in ("provider_e2e", "action", "docker", "benchmark"):
+                    self.assertTrue(route[key], key)
+                self.assertFalse(route["provider_subset"])
+        mixed = ci.plan({"scripts/ci_plan.py", "crates/vx-providers/node/provider.star"})
+        self.assertTrue(mixed["provider_e2e"])
+        self.assertFalse(mixed["provider_subset"])
+        self.assertEqual(mixed["changed_providers"], "")
+        build_docs = ci.plan({".github/actions/build-docs/action.yml"})
+        self.assertTrue(build_docs["site"])
+        for key in ("provider_e2e", "action", "docker", "benchmark"):
+            self.assertFalse(build_docs[key], key)
+
     def test_windows_bridge_is_embedded_in_cli(self):
         route = ci.plan({"crates/vx-msbuild-bridge/src/main.rs"})
         self.assertIn("-p vx-cli", route["test_packages"])
