@@ -397,6 +397,8 @@ impl ProjectToolsConfig {
             // Node.js ecosystem - ONLY npm/npx are bundled with Node.js
             // pnpm, yarn, bun are INDEPENDENT tools with their own version schemes
             "npm" | "npx" => Some("node"),
+            "bunx" => Some("bun"),
+            "uvx" => Some("uv"),
 
             // Python ecosystem - pip is often bundled with Python
             // uv is independent and should not fall back
