@@ -100,6 +100,7 @@ fn python37_keeps_its_published_rez_bundle(
     let platform = PlatformInfo {
         os: os.to_string(),
         arch: arch.to_string(),
+        libc: if os == "linux" { "gnu" } else { "unknown" }.to_string(),
         target: target.to_string(),
     };
     let context = ProviderContext::new("python", std::env::temp_dir())
@@ -139,6 +140,7 @@ fn windows_x64() -> PlatformInfo {
     PlatformInfo {
         os: "windows".to_string(),
         arch: "x64".to_string(),
+        libc: "unknown".to_string(),
         target: "x86_64-pc-windows-msvc".to_string(),
     }
 }
@@ -147,6 +149,7 @@ fn windows_x86() -> PlatformInfo {
     PlatformInfo {
         os: "windows".to_string(),
         arch: "x86".to_string(),
+        libc: "unknown".to_string(),
         target: "i686-pc-windows-msvc".to_string(),
     }
 }
@@ -155,6 +158,7 @@ fn windows_gnu() -> PlatformInfo {
     PlatformInfo {
         os: "windows".to_string(),
         arch: "x64".to_string(),
+        libc: "unknown".to_string(),
         target: "x86_64-pc-windows-gnu".to_string(),
     }
 }
@@ -210,6 +214,7 @@ fn maps_supported_platform_to_an_immutable_bundle_asset(
     let platform = PlatformInfo {
         os: os.to_string(),
         arch: arch.to_string(),
+        libc: if os == "linux" { "gnu" } else { "unknown" }.to_string(),
         target: triple.to_string(),
     };
     let descriptor = call("download_url", &platform);

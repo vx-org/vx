@@ -169,11 +169,8 @@ pub(super) fn make_offline_rez_descriptor_fn_with_source(
 pub fn make_install_layout_fn(
     name: impl Into<String>,
     content: impl Into<String>,
-) -> impl Fn(
-    String,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = anyhow::Result<Option<serde_json::Value>>> + Send>,
-> + Send
+) -> impl Fn(String, vx_runtime::Platform) -> StarlarkHookFuture<Option<serde_json::Value>>
++ Send
 + Sync
 + 'static {
     make_install_layout_fn_with_source(name, content, None)
@@ -183,16 +180,13 @@ pub(super) fn make_install_layout_fn_with_source(
     name: impl Into<String>,
     content: impl Into<String>,
     rez_source: Option<vx_runtime::RezSourceInfo>,
-) -> impl Fn(
-    String,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = anyhow::Result<Option<serde_json::Value>>> + Send>,
-> + Send
+) -> impl Fn(String, vx_runtime::Platform) -> StarlarkHookFuture<Option<serde_json::Value>>
++ Send
 + Sync
 + 'static {
     let name: Arc<str> = Arc::from(name.into());
     let content: Arc<str> = Arc::from(content.into());
-    move |version: String| {
+    move |version: String, platform: vx_runtime::Platform| {
         let name = Arc::clone(&name);
         let content = Arc::clone(&content);
         let rez_source = rez_source.clone();
@@ -203,7 +197,7 @@ pub(super) fn make_install_layout_fn_with_source(
                 .with_rez_source_opt(rez_source);
 
             let layout = provider
-                .install_layout(&version)
+                .install_layout_for_platform(&version, None, &platform)
                 .await
                 .map_err(|e| anyhow::anyhow!("{} install_layout failed: {e}", name))?;
 
@@ -212,7 +206,7 @@ pub(super) fn make_install_layout_fn_with_source(
             }
 
             let raw = provider
-                .install_layout_raw(&version)
+                .install_layout_raw_for_platform(&version, None, &platform)
                 .await
                 .map_err(|e| anyhow::anyhow!("{} install_layout (raw) failed: {e}", name))?;
 
@@ -396,14 +390,11 @@ pub(super) fn make_install_layout_fn_owned(
     content: Arc<str>,
     runtime_name: String,
     rez_source: Option<vx_runtime::RezSourceInfo>,
-) -> impl Fn(
-    String,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = anyhow::Result<Option<serde_json::Value>>> + Send>,
-> + Send
+) -> impl Fn(String, vx_runtime::Platform) -> StarlarkHookFuture<Option<serde_json::Value>>
++ Send
 + Sync
 + 'static {
-    move |version: String| {
+    move |version: String, platform: vx_runtime::Platform| {
         let provider_name = Arc::clone(&provider_name);
         let content = Arc::clone(&content);
         let rt_name = runtime_name.clone();
@@ -417,7 +408,7 @@ pub(super) fn make_install_layout_fn_owned(
                 .with_rez_source_opt(rez_source);
 
             let layout = provider
-                .install_layout_for_runtime(&version, Some(&rt_name))
+                .install_layout_for_platform(&version, Some(&rt_name), &platform)
                 .await
                 .map_err(|e| anyhow::anyhow!("{} install_layout failed: {e}", provider_name))?;
 
@@ -426,7 +417,7 @@ pub(super) fn make_install_layout_fn_owned(
             }
 
             let raw = provider
-                .install_layout_raw_for_runtime(&version, Some(&rt_name))
+                .install_layout_raw_for_platform(&version, Some(&rt_name), &platform)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!("{} install_layout (raw) failed: {e}", provider_name)

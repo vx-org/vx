@@ -77,7 +77,7 @@ async fn test_godot_managed_cache_requires_the_complete_pair_and_executes_the_ed
     assert_eq!(layout["executable_paths"], json!([editor]));
     assert_eq!(layout["required_paths"], json!([editor, console]));
     let runtime = ManifestDrivenRuntime::new("godot", "godot", ProviderSource::BuiltIn)
-        .with_install_layout(move |_| {
+        .with_install_layout(move |_, _| {
             let layout = layout.clone();
             Box::pin(async move { Ok(Some(layout)) })
         });

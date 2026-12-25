@@ -17,6 +17,8 @@ pub struct PlatformInfo {
     pub os: String,
     /// Architecture: "x64", "arm64", "x86"
     pub arch: String,
+    /// Linux C library ABI: "gnu" or "musl" ("unknown" elsewhere).
+    pub libc: String,
     /// Full target triple: "x86_64-pc-windows-msvc"
     pub target: String,
 }
@@ -24,11 +26,7 @@ pub struct PlatformInfo {
 impl PlatformInfo {
     /// Create platform info from the current system
     pub fn current() -> Self {
-        Self {
-            os: Self::detect_os(),
-            arch: Self::detect_arch(),
-            target: Self::detect_target(),
-        }
+        Self::from_runtime_platform(&vx_runtime::Platform::current())
     }
 
     /// Create platform info from a [`vx_runtime::Platform`].
@@ -60,84 +58,38 @@ impl PlatformInfo {
             vx_runtime::Arch::Riscv64 => "riscv64",
             vx_runtime::Arch::Unknown => "unknown",
         };
-        let arch_triple = match platform.arch {
-            vx_runtime::Arch::X86_64 => "x86_64",
-            vx_runtime::Arch::Aarch64 => "aarch64",
-            vx_runtime::Arch::Arm => "arm",
-            vx_runtime::Arch::Armv7 => "armv7",
-            vx_runtime::Arch::X86 => "i686",
-            vx_runtime::Arch::PowerPC64 => "powerpc64",
-            vx_runtime::Arch::PowerPC64LE => "powerpc64le",
-            vx_runtime::Arch::S390x => "s390x",
-            vx_runtime::Arch::Riscv64 => "riscv64",
-            vx_runtime::Arch::Unknown => "unknown",
+        let libc = match platform.os {
+            vx_runtime::Os::Linux => platform.libc.as_str(),
+            _ => "unknown",
         };
-        let os_triple = match platform.os {
-            vx_runtime::Os::Windows => "pc-windows-msvc",
-            vx_runtime::Os::MacOS => "apple-darwin",
-            vx_runtime::Os::Linux => {
-                if platform.libc.is_musl() {
-                    "unknown-linux-musl"
-                } else {
-                    "unknown-linux-gnu"
-                }
+        let target = match platform.os {
+            vx_runtime::Os::FreeBSD | vx_runtime::Os::Unknown => {
+                let arch_triple = match platform.arch {
+                    vx_runtime::Arch::X86_64 => "x86_64",
+                    vx_runtime::Arch::Aarch64 => "aarch64",
+                    vx_runtime::Arch::Arm => "arm",
+                    vx_runtime::Arch::Armv7 => "armv7",
+                    vx_runtime::Arch::X86 => "i686",
+                    vx_runtime::Arch::PowerPC64 => "powerpc64",
+                    vx_runtime::Arch::PowerPC64LE => "powerpc64le",
+                    vx_runtime::Arch::S390x => "s390x",
+                    vx_runtime::Arch::Riscv64 => "riscv64",
+                    vx_runtime::Arch::Unknown => "unknown",
+                };
+                let os_triple = match platform.os {
+                    vx_runtime::Os::FreeBSD => "unknown-freebsd",
+                    _ => "unknown",
+                };
+                format!("{arch_triple}-{os_triple}")
             }
-            vx_runtime::Os::FreeBSD => "unknown-freebsd",
-            vx_runtime::Os::Unknown => "unknown",
+            _ => platform.rust_target_triple().to_string(),
         };
         Self {
             os: os.to_string(),
             arch: arch.to_string(),
-            target: format!("{}-{}", arch_triple, os_triple),
+            libc: libc.to_string(),
+            target,
         }
-    }
-
-    fn detect_os() -> String {
-        if cfg!(target_os = "windows") {
-            "windows".to_string()
-        } else if cfg!(target_os = "macos") {
-            "macos".to_string()
-        } else if cfg!(target_os = "linux") {
-            "linux".to_string()
-        } else {
-            "unknown".to_string()
-        }
-    }
-
-    fn detect_arch() -> String {
-        if cfg!(target_arch = "x86_64") {
-            "x64".to_string()
-        } else if cfg!(target_arch = "aarch64") {
-            "arm64".to_string()
-        } else if cfg!(target_arch = "x86") {
-            "x86".to_string()
-        } else {
-            "unknown".to_string()
-        }
-    }
-
-    fn detect_target() -> String {
-        // Get target at runtime
-        std::env::var("TARGET").unwrap_or_else(|_| {
-            // Fallback to compile-time target triple
-            if cfg!(target_arch = "x86_64") {
-                if cfg!(target_os = "windows") {
-                    "x86_64-pc-windows-msvc".to_string()
-                } else if cfg!(target_os = "macos") {
-                    "x86_64-apple-darwin".to_string()
-                } else {
-                    "x86_64-unknown-linux-gnu".to_string()
-                }
-            } else if cfg!(target_arch = "aarch64") {
-                if cfg!(target_os = "macos") {
-                    "aarch64-apple-darwin".to_string()
-                } else {
-                    "aarch64-unknown-linux-gnu".to_string()
-                }
-            } else {
-                "unknown".to_string()
-            }
-        })
     }
 }
 

@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use rstest::rstest;
 use tempfile::TempDir;
 use vx_runtime::{
-    Arch, Ecosystem, HttpClient, Installer, ManifestDrivenRuntime, Os, Platform, ProviderSource,
-    RealFileSystem, RealPathProvider, Runtime, RuntimeContext, VersionInfo,
+    Arch, Ecosystem, HttpClient, Installer, Libc, ManifestDrivenRuntime, Os, Platform,
+    ProviderSource, RealFileSystem, RealPathProvider, Runtime, RuntimeContext, VersionInfo,
 };
 
 #[derive(Debug)]
@@ -122,7 +122,7 @@ async fn manifest_runtime_repairs_incomplete_managed_installation() {
         .with_download_url(|_, _| {
             Box::pin(async { Ok(Some("https://example.invalid/tool.zip".to_string())) })
         })
-        .with_install_layout(|_| {
+        .with_install_layout(|_, _| {
             Box::pin(async {
                 Ok(Some(serde_json::json!({
                     "executable_paths": ["bin/tool.exe"],
@@ -245,6 +245,17 @@ fn test_platform_current() {
 
     // Should detect something
     assert!(!platform.as_str().is_empty());
+}
+
+#[test]
+fn test_linux_lock_key_includes_libc() {
+    let gnu = Platform::with_libc(Os::Linux, Arch::X86_64, Libc::Gnu);
+    let musl = Platform::with_libc(Os::Linux, Arch::X86_64, Libc::Musl);
+    let win = Platform::new(Os::Windows, Arch::X86_64);
+
+    assert_eq!(gnu.lock_key(), "linux-x64-gnu");
+    assert_eq!(musl.lock_key(), "linux-x64-musl");
+    assert_eq!(win.lock_key(), "windows-x64");
 }
 
 #[test]

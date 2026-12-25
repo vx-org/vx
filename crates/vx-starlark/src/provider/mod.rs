@@ -634,7 +634,20 @@ impl StarlarkProvider {
         version: &str,
         runtime_name: Option<&str>,
     ) -> Result<Option<InstallLayout>> {
-        let mut ctx = self.base_context().with_version(version);
+        self.install_layout_for_platform(version, runtime_name, &vx_runtime::Platform::current())
+            .await
+    }
+
+    /// Call `install_layout` for an explicit target platform.
+    pub async fn install_layout_for_platform(
+        &self,
+        version: &str,
+        runtime_name: Option<&str>,
+        platform: &vx_runtime::Platform,
+    ) -> Result<Option<InstallLayout>> {
+        let mut ctx = self.base_context().with_version(version).with_platform(
+            &crate::context::PlatformInfo::from_runtime_platform(platform),
+        );
         if let Some(name) = runtime_name {
             ctx = ctx.with_runtime_name(name);
         }
@@ -657,7 +670,24 @@ impl StarlarkProvider {
         version: &str,
         runtime_name: Option<&str>,
     ) -> Result<Option<serde_json::Value>> {
-        let mut ctx = self.base_context().with_version(version);
+        self.install_layout_raw_for_platform(
+            version,
+            runtime_name,
+            &vx_runtime::Platform::current(),
+        )
+        .await
+    }
+
+    /// Call the raw `install_layout` hook for an explicit target platform.
+    pub async fn install_layout_raw_for_platform(
+        &self,
+        version: &str,
+        runtime_name: Option<&str>,
+        platform: &vx_runtime::Platform,
+    ) -> Result<Option<serde_json::Value>> {
+        let mut ctx = self.base_context().with_version(version).with_platform(
+            &crate::context::PlatformInfo::from_runtime_platform(platform),
+        );
         if let Some(name) = runtime_name {
             ctx = ctx.with_runtime_name(name);
         }

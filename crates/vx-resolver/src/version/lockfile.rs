@@ -732,18 +732,9 @@ fn is_leap_year(year: u64) -> bool {
 
 /// Get current platform string
 fn current_platform() -> String {
-    let arch = std::env::consts::ARCH;
-    let os = std::env::consts::OS;
-
-    // Map to common platform strings
-    let os_str = match os {
-        "windows" => "pc-windows-msvc",
-        "macos" => "apple-darwin",
-        "linux" => "unknown-linux-gnu",
-        _ => os,
-    };
-
-    format!("{}-{}", arch, os_str)
+    vx_runtime::Platform::current()
+        .rust_target_triple()
+        .to_string()
 }
 
 #[cfg(test)]

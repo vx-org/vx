@@ -234,6 +234,15 @@ impl Platform {
         format!("{}-{}", self.os.as_str(), self.arch.as_str())
     }
 
+    /// Stable lock-file key that preserves the Linux payload ABI.
+    pub fn lock_key(&self) -> String {
+        if self.os == Os::Linux {
+            format!("{}-{}-{}", self.os.as_str(), self.arch.as_str(), self.libc)
+        } else {
+            self.as_str()
+        }
+    }
+
     /// Check if this is a Windows platform
     pub fn is_windows(&self) -> bool {
         self.os == Os::Windows

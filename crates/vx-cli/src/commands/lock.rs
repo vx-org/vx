@@ -11,7 +11,7 @@ use vx_paths::project::{LOCK_FILE_NAME, find_vx_config};
 use vx_resolver::{
     Ecosystem, LockFile, LockedTool, ResolvedVersion, Version, VersionRequest, VersionSolver,
 };
-use vx_runtime::{Arch, Os, Platform, ProviderRegistry, RuntimeContext, VersionInfo};
+use vx_runtime::{Arch, Libc, Os, Platform, ProviderRegistry, RuntimeContext, VersionInfo};
 
 /// Common platforms to generate download URLs for in the lock file.
 /// These are the primary supported platforms for most tools.
@@ -23,6 +23,8 @@ fn common_platforms() -> Vec<Platform> {
         Platform::new(Os::MacOS, Arch::Aarch64),
         Platform::new(Os::Linux, Arch::X86_64),
         Platform::new(Os::Linux, Arch::Aarch64),
+        Platform::with_libc(Os::Linux, Arch::X86_64, Libc::Musl),
+        Platform::with_libc(Os::Linux, Arch::Aarch64, Libc::Musl),
     ]
 }
 
@@ -456,7 +458,7 @@ async fn resolve_tool_version(
 
         // Generate platform-specific URLs for cross-platform reproducibility
         for platform in common_platforms() {
-            let platform_key = platform.as_str();
+            let platform_key = platform.lock_key();
             if let Ok(Some(url)) = runtime.download_url(&dl_version, &platform).await {
                 locked = locked.with_platform_url(platform_key, url);
             }
@@ -578,7 +580,7 @@ async fn resolve_tool_version(
     let mut current_raw_url: Option<String> = None;
     let current_platform = vx_runtime::Platform::current();
     for platform in common_platforms() {
-        let platform_key = platform.as_str();
+        let platform_key = platform.lock_key();
         if let Ok(Some(url)) = runtime.download_url(&download_version, &platform).await {
             let portable_url = active_rez_source
                 .as_ref()
