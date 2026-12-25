@@ -289,8 +289,9 @@ fn finalize_command(
     // If inherit_vx_path is enabled, prepend all vx-managed tool bin directories to PATH
     if inherit_vx_path && let Some(vx_path) = vx_tools_path {
         let current_path = final_env
-            .get("PATH")
-            .cloned()
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.clone())
             .or_else(|| std::env::var("PATH").ok())
             .unwrap_or_default();
 
@@ -300,6 +301,7 @@ fn finalize_command(
             vx_paths::prepend_to_path(&current_path, &[vx_path])
         };
 
+        final_env.retain(|k, _| !k.eq_ignore_ascii_case("PATH"));
         final_env.insert("PATH".to_string(), new_path);
         trace!("PATH includes vx-managed tools for {}", resolution.runtime);
     }
@@ -310,8 +312,9 @@ fn finalize_command(
     // like cmd.exe (Windows) or sh/bash (Unix).
     {
         let current_path = final_env
-            .get("PATH")
-            .cloned()
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.clone())
             .or_else(|| std::env::var("PATH").ok())
             .unwrap_or_default();
 
@@ -338,6 +341,7 @@ fn finalize_command(
             let new_path = std::env::join_paths(&path_parts)
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or(current_path);
+            final_env.retain(|k, _| !k.eq_ignore_ascii_case("PATH"));
             final_env.insert("PATH".to_string(), new_path);
             trace!("Added essential system paths for child processes");
         }

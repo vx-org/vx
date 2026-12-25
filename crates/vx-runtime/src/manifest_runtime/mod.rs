@@ -16,9 +16,11 @@
 pub mod detection;
 pub mod install;
 pub mod integrity;
+pub mod rez_source;
 pub mod shell;
 pub mod types;
 
+pub use rez_source::{RezSourceInfo, SourceAuthRule};
 pub use types::{
     DetectionConfig, InstallStrategy, ProvidedTool, ProviderSource, ScriptType, ShellDefinition,
     SystemDepType, SystemDependency, SystemDepsConfig,
@@ -28,7 +30,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[cfg(windows)]
+#[cfg(any(windows, feature = "rez-bundles"))]
 use anyhow::Context;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -403,6 +405,8 @@ pub struct RezBundleRequest {
     pub architecture: String,
     /// Program to resolve from the activated environment.
     pub program: PathBuf,
+    /// Optional leading arguments passed to `program` (e.g. `["-m", "pip"]` for bundled pip).
+    pub program_args: Vec<String>,
     /// Optional path relative to the resolved repository that must exist for
     /// activation to proceed. Providers with both a portable install and a
     /// published Rez bundle use this to keep ordinary portable installs from
@@ -440,10 +444,21 @@ impl RezBundleRequest {
             platform: platform.into(),
             architecture: architecture.into(),
             program: program.into(),
+            program_args: Vec::new(),
             required_package_path: None,
             checksum_url: None,
             index_url: None,
         }
+    }
+
+    /// Prepend fixed arguments whenever `program` is executed (e.g. `["-m", "pip"]`).
+    pub fn with_program_args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.program_args = args.into_iter().map(Into::into).collect();
+        self
     }
 
     /// Require a package payload file (relative to the repository) to exist
@@ -461,6 +476,74 @@ impl RezBundleRequest {
         self.checksum_url = checksum_url;
         self.index_url = index_url;
         self
+    }
+}
+
+/// Activate the selected bundle repositories in a single SDK solve, using the
+/// caller's filtered environment as the parent. Paths must be rooted in the
+/// corresponding installed repositories before calling this function.
+pub async fn activate_rez_bundles(
+    bundles: &[RezBundleRequest],
+    parent: HashMap<String, String>,
+) -> Result<HashMap<String, String>> {
+    let Some(target) = bundles.first() else {
+        return Ok(parent);
+    };
+    #[cfg(not(feature = "rez-bundles"))]
+    {
+        let _ = target;
+        anyhow::bail!("Rez bundle activation requires the vx-runtime `rez-bundles` feature");
+    }
+    #[cfg(feature = "rez-bundles")]
+    {
+        let mut requirements = Vec::new();
+        let mut repositories = Vec::new();
+        for bundle in bundles {
+            anyhow::ensure!(
+                bundle.bundle_schema_version == 1,
+                "unsupported Rez bundle schema version: {}",
+                bundle.bundle_schema_version
+            );
+            anyhow::ensure!(
+                bundle.platform == target.platform && bundle.architecture == target.architecture,
+                "project Rez bundles require different target platforms"
+            );
+            if bundle.checksum_url.is_some() || bundle.index_url.is_some() {
+                let receipt_path = bundle.repository.join(integrity::REZ_ARTIFACT_RECEIPT_FILE);
+                let receipt = std::fs::read_to_string(&receipt_path).map_err(|error| {
+                    anyhow::anyhow!(
+                        "verified artifact receipt is required before Rez activation at {}: {error}",
+                        receipt_path.display()
+                    )
+                })?;
+                anyhow::ensure!(
+                    integrity::receipt_matches_contract(
+                        &receipt,
+                        None,
+                        bundle.checksum_url.as_deref(),
+                        bundle.index_url.as_deref(),
+                    ),
+                    "verified artifact receipt does not match the Rez asset integrity contract"
+                );
+            }
+            if !repositories.contains(&bundle.repository) {
+                repositories.push(bundle.repository.clone());
+            }
+            for requirement in &bundle.requirements {
+                if !requirements.contains(requirement) {
+                    requirements.push(requirement.clone());
+                }
+            }
+        }
+        let request = vx_rez_adapter::ResolveRequest::new(requirements)
+            .package_paths(repositories)
+            .target(&target.platform, &target.architecture)
+            .parent_environment(parent);
+        let resolved = vx_rez_adapter::RezAdapter::new()
+            .resolve_env_async(&request)
+            .await
+            .context("Rez bundle activation failed")?;
+        Ok(resolved.environment.into_iter().collect())
     }
 }
 
@@ -483,7 +566,7 @@ pub type RezBundleFn = Arc<
 #[cfg(feature = "rez-bundles")]
 fn resolve_on_environment_path(
     program: &Path,
-    environment: &std::collections::BTreeMap<String, String>,
+    environment: &HashMap<String, String>,
 ) -> Option<PathBuf> {
     if program.is_absolute() {
         return program.is_file().then(|| program.to_path_buf());
@@ -1168,17 +1251,33 @@ impl ManifestDrivenRuntime {
         layout: &serde_json::Value,
         ctx: &RuntimeContext,
     ) -> bool {
+        let has_explicit_exe = layout
+            .get("executable_paths")
+            .and_then(|p| p.as_array())
+            .is_some_and(|a| !a.is_empty())
+            || (layout.get("target_dir").is_some() && layout.get("target_name").is_some());
+        let required_paths = layout.get("required_paths").and_then(|p| p.as_array());
+        let has_required_paths = required_paths.is_some_and(|a| !a.is_empty());
+
+        let required_ok = required_paths.is_none_or(|paths| {
+            paths.iter().all(|path| {
+                path.as_str()
+                    .is_some_and(|path| ctx.fs.exists(&install_dir.join(path)))
+            })
+        });
+        if !required_ok {
+            return false;
+        }
+
+        // Generic Rez bundle layouts declare package.py required_paths without a
+        // root executable_paths hint because the executable lives inside the
+        // Rez package payload resolved by RezAdapter.
+        if has_required_paths && !has_explicit_exe {
+            return true;
+        }
+
         ctx.fs
             .exists(&self.resolve_exe_path_from_layout(install_dir, layout))
-            && layout
-                .get("required_paths")
-                .and_then(|paths| paths.as_array())
-                .is_none_or(|paths| {
-                    paths.iter().all(|path| {
-                        path.as_str()
-                            .is_some_and(|path| ctx.fs.exists(&install_dir.join(path)))
-                    })
-                })
     }
 
     async fn managed_installation_is_complete(
@@ -1418,13 +1517,69 @@ impl Runtime for ManifestDrivenRuntime {
         self.bundled_with.is_none()
     }
 
+    async fn installed_rez_bundle(
+        &self,
+        version: &str,
+        context: &RuntimeContext,
+    ) -> Result<Option<RezBundleRequest>> {
+        let Some(descriptor) = &self.rez_bundle_fn else {
+            return Ok(None);
+        };
+        let store = context.paths.version_store_dir(self.store_name(), version);
+        if !store.is_dir() {
+            return Ok(None);
+        }
+        let Some(mut request) = descriptor(version.to_owned()).await? else {
+            return Ok(None);
+        };
+        request.repository = store.join(request.repository);
+        // A provider may publish a Rez bundle while also installing a portable
+        // payload into the same store directory (Python 3.7.9 is one such case).
+        // Keep a clean portable install from being activated as a bundle by
+        // requiring the bundle payload to actually be present, mirroring the
+        // guard in prepare_execution().
+        if let Some(ref required) = request.required_package_path
+            && !request.repository.join(required).is_file()
+        {
+            debug!(
+                "Skipping installed Rez bundle for {} {}: bundle payload {} is not installed",
+                self.name,
+                version,
+                required.display()
+            );
+            return Ok(None);
+        }
+        if request.checksum_url.is_some() || request.index_url.is_some() {
+            let receipt_path = request
+                .repository
+                .join(integrity::REZ_ARTIFACT_RECEIPT_FILE);
+            let Ok(receipt) = context.fs.read_to_string(&receipt_path) else {
+                anyhow::bail!(
+                    "verified artifact receipt is required before Rez activation at {}: missing or unreadable",
+                    receipt_path.display()
+                );
+            };
+            anyhow::ensure!(
+                integrity::receipt_matches_contract(
+                    &receipt,
+                    None,
+                    request.checksum_url.as_deref(),
+                    request.index_url.as_deref(),
+                ),
+                "verified artifact receipt does not match the Rez asset integrity contract"
+            );
+        }
+        Ok(Some(request))
+    }
+
     async fn prepare_execution(
         &self,
         version: &str,
         ctx: &crate::ExecutionContext,
     ) -> Result<crate::ExecutionPrep> {
+        #[cfg_attr(not(feature = "rez-bundles"), allow(unused_mut))]
         if let Some(ref rez_bundle_fn) = self.rez_bundle_fn
-            && let Some(request) = rez_bundle_fn(version.to_string()).await?
+            && let Some(mut request) = rez_bundle_fn(version.to_string()).await?
         {
             #[cfg(not(feature = "rez-bundles"))]
             {
@@ -1443,15 +1598,12 @@ impl Runtime for ManifestDrivenRuntime {
                     ));
                 }
 
-                let repository = if request.repository.is_absolute() {
-                    request.repository.clone()
-                } else {
-                    let paths = vx_paths::VxPaths::new()
-                        .map_err(|error| anyhow::anyhow!("failed to resolve vx paths: {error}"))?;
-                    paths
+                if !request.repository.is_absolute() {
+                    request.repository = vx_paths::VxPaths::new()
+                        .map_err(|error| anyhow::anyhow!("failed to resolve vx paths: {error}"))?
                         .version_store_dir(self.store_name(), version)
-                        .join(&request.repository)
-                };
+                        .join(&request.repository);
+                }
                 // A provider may publish a Rez bundle while also installing a
                 // portable payload into the same store directory (Python 3.7.9
                 // is one such case). Only attempt activation when the bundle's
@@ -1459,7 +1611,7 @@ impl Runtime for ManifestDrivenRuntime {
                 // to the ordinary resolved executable so a clean portable
                 // install still starts.
                 if let Some(ref required) = request.required_package_path
-                    && !repository.join(required).is_file()
+                    && !request.repository.join(required).is_file()
                 {
                     debug!(
                         "Skipping Rez activation for {} {}: bundle payload {} is not installed",
@@ -1470,49 +1622,22 @@ impl Runtime for ManifestDrivenRuntime {
                     return Ok(crate::ExecutionPrep::default());
                 }
 
-                if request.checksum_url.is_some() || request.index_url.is_some() {
-                    let receipt_path = repository.join(integrity::REZ_ARTIFACT_RECEIPT_FILE);
-                    let receipt = std::fs::read_to_string(&receipt_path).map_err(|error| {
+                let environment =
+                    activate_rez_bundles(std::slice::from_ref(&request), ctx.env.clone()).await?;
+                let executable = resolve_on_environment_path(&request.program, &environment)
+                    .ok_or_else(|| {
                         anyhow::anyhow!(
-                            "verified artifact receipt is required before Rez activation at {}: {error}",
-                            receipt_path.display()
+                            "Rez bundle program was not found: {}",
+                            request.program.display()
                         )
                     })?;
-                    if !integrity::receipt_matches_contract(
-                        &receipt,
-                        None,
-                        request.checksum_url.as_deref(),
-                        request.index_url.as_deref(),
-                    ) {
-                        return Err(anyhow::anyhow!(
-                            "verified artifact receipt does not match the Rez asset integrity contract"
-                        ));
-                    }
-                }
-
-                let resolve_request = vx_rez_adapter::ResolveRequest::new(
-                    request.requirements.iter().map(String::as_str),
-                )
-                .package_paths([repository])
-                .target(&request.platform, &request.architecture)
-                .parent_environment(ctx.env.clone());
-                let resolved = vx_rez_adapter::RezAdapter::new()
-                    .resolve_env_async(&resolve_request)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("Rez bundle activation failed: {error}"))?;
-                let executable =
-                    resolve_on_environment_path(&request.program, &resolved.environment)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Rez bundle program was not found: {}",
-                                request.program.display()
-                            )
-                        })?;
+                let mut command_prefix = self.command_prefix.clone();
+                command_prefix.extend(request.program_args.clone());
 
                 return Ok(crate::ExecutionPrep {
                     executable_override: Some(executable),
-                    env_vars: resolved.environment.into_iter().collect(),
-                    command_prefix: self.command_prefix.clone(),
+                    env_vars: environment,
+                    command_prefix,
                     proxy_ready: true,
                     message: Some(format!(
                         "Using {} {} from an immutable Rez bundle",
@@ -1531,7 +1656,7 @@ impl Runtime for ManifestDrivenRuntime {
 
             let paths = vx_paths::VxPaths::new()
                 .map_err(|e| anyhow::anyhow!("Failed to get VxPaths: {}", e))?;
-            let store_name = parent;
+            let store_name = self.store_name();
             let platform = crate::platform::Platform::current();
 
             let path_manager = vx_paths::PathManager::from_paths(paths.clone());
@@ -1661,6 +1786,14 @@ impl Runtime for ManifestDrivenRuntime {
                     )),
                     ..Default::default()
                 });
+            }
+
+            if self.store_name_override.is_some() {
+                anyhow::bail!(
+                    "{} executable not found in configured Rez installation of {}",
+                    self.name,
+                    parent
+                );
             }
 
             return Ok(crate::ExecutionPrep {
@@ -1815,6 +1948,10 @@ impl Runtime for ManifestDrivenRuntime {
             }
         }
 
+        if self.store_name_override.is_some() {
+            return Ok(vec![]);
+        }
+
         // 2. Honor provider-declared system paths for tools such as MSVC that
         // are intentionally not added to the global PATH.
         if !self.system_paths.is_empty() && find_first_glob_match(&self.system_paths).is_some() {
@@ -1865,6 +2002,40 @@ impl Runtime for ManifestDrivenRuntime {
             .await
         {
             return Ok(None);
+        }
+
+        #[cfg(feature = "rez-bundles")]
+        if let Some(ref rez_bundle_fn) = self.rez_bundle_fn
+            && let Ok(Some(request)) = rez_bundle_fn(version.to_string()).await
+        {
+            let repository = if request.repository.is_absolute() {
+                request.repository.clone()
+            } else {
+                install_path.join(&request.repository)
+            };
+            let payload_present = request
+                .required_package_path
+                .as_ref()
+                .is_none_or(|required| repository.join(required).is_file());
+            if payload_present && request.bundle_schema_version == 1 {
+                let resolve_request = vx_rez_adapter::ResolveRequest::new(
+                    request.requirements.iter().map(String::as_str),
+                )
+                .package_paths([repository])
+                .target(&request.platform, &request.architecture);
+                if let Ok(resolved) = vx_rez_adapter::RezAdapter::new()
+                    .resolve_env_async(&resolve_request)
+                    .await
+                {
+                    let resolved_env: HashMap<String, String> =
+                        resolved.environment.into_iter().collect();
+                    if let Some(executable) =
+                        resolve_on_environment_path(&request.program, &resolved_env)
+                    {
+                        return Ok(Some(executable));
+                    }
+                }
+            }
         }
 
         // The provider's own `get_execute_path` wins over the layout-derived path:
@@ -1929,7 +2100,7 @@ impl Runtime for ManifestDrivenRuntime {
         };
 
         let platform = crate::platform::Platform::current();
-        let store_name = self.bundled_with.as_deref().unwrap_or(&self.name);
+        let store_name = self.store_name();
         // New layout: install_dir = ~/.vx/store/<store_name>/<version>/
         // (no platform subdirectory). Fall back to platform dir for old installs.
         let version_dir = ctx.paths.version_store_dir(store_name, version);

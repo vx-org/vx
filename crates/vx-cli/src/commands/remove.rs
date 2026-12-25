@@ -16,6 +16,10 @@ pub async fn handle(
     version: Option<&str>,
     force: bool,
 ) -> Result<()> {
+    // Fail closed when an explicit custom Rez source for this tool is invalid
+    // so ProviderHandle never falls back to deleting the default public install.
+    crate::registry::ensure_valid_rez_source(tool_name)?;
+
     // ── Step 1: Try ProviderHandle (RFC-0037) ─────────────────────────────
     {
         let reg = global_registry().await;

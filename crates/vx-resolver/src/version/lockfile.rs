@@ -467,6 +467,51 @@ impl LockFile {
         inconsistencies
     }
 
+    /// Check lock file consistency including configured Rez artifact source and build identity.
+    ///
+    /// `expected_rez_sources` maps `tool_name -> (expected_source_id, expected_identity_hash)`.
+    pub fn check_consistency_with_sources(
+        &self,
+        config_tools: &BTreeMap<String, String>,
+        expected_rez_sources: &BTreeMap<String, (String, String)>,
+    ) -> Vec<LockFileInconsistency> {
+        let mut inconsistencies = self.check_consistency(config_tools);
+
+        for name in config_tools.keys() {
+            let Some(locked) = self.tools.get(name) else {
+                continue;
+            };
+            match expected_rez_sources.get(name) {
+                Some((expected_source, expected_hash)) => {
+                    let locked_hash = locked.metadata.get("rez_source_id").map(String::as_str);
+                    if &locked.source != expected_source
+                        || locked_hash != Some(expected_hash.as_str())
+                    {
+                        inconsistencies.push(LockFileInconsistency::SourceMismatch {
+                            tool: name.clone(),
+                            expected_source: format!("{expected_source} ({expected_hash})"),
+                            locked_source: match locked_hash {
+                                Some(h) => format!("{} ({h})", locked.source),
+                                None => locked.source.clone(),
+                            },
+                        });
+                    }
+                }
+                None => {
+                    if locked.metadata.contains_key("rez_source_id") {
+                        inconsistencies.push(LockFileInconsistency::SourceMismatch {
+                            tool: name.clone(),
+                            expected_source: "default provider".to_string(),
+                            locked_source: locked.source.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        inconsistencies
+    }
+
     /// Merge another lock file into this one
     ///
     /// Tools from `other` will overwrite tools in `self` if they exist.
@@ -573,6 +618,12 @@ pub enum LockFileInconsistency {
         config_version: String,
         locked_from: String,
     },
+    /// Explicit artifact source or immutable build identity changed
+    SourceMismatch {
+        tool: String,
+        expected_source: String,
+        locked_source: String,
+    },
 }
 
 impl std::fmt::Display for LockFileInconsistency {
@@ -600,6 +651,17 @@ impl std::fmt::Display for LockFileInconsistency {
                     f,
                     "Tool '{}' version changed: vx.toml has '{}', lock has '{}'",
                     tool, config_version, locked_from
+                )
+            }
+            Self::SourceMismatch {
+                tool,
+                expected_source,
+                locked_source,
+            } => {
+                write!(
+                    f,
+                    "Tool '{}' artifact source changed: config expects '{}', lock has '{}'",
+                    tool, expected_source, locked_source
                 )
             }
         }

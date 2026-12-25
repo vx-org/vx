@@ -213,6 +213,9 @@ exclude_patterns = ["Microsoft.VisualStudio.Component.VC.Llvm*"]
 | `install_env` | table | Environment variables set during installation |
 | `components` | string[] | Optional components to install (e.g., MSVC: `spectre`, `mfc`, `atl`, `asan`, `cli`) |
 | `exclude_patterns` | string[] | Package ID patterns to exclude during installation |
+| `source` | string | Explicit schema-v1 Rez bundle source URL or local directory path (`""` clears an inherited user source) |
+| `build` | string | Optional immutable build/release tag for `source` (defaults to `<tool>-<version>`) |
+| `token_env` | string | Optional environment variable name supplying a bearer token for `source` (never a raw token) |
 
 If `os` is not specified, the runtime is installed on all platforms. When specified, vx only installs it on the listed operating systems.
 
@@ -228,6 +231,34 @@ If `os` is not specified, the runtime is installed on all platforms. When specif
 | Channel | `"stable"` | Release channel (e.g., Rust: `stable`, `nightly`, `beta`) |
 
 > **Rust note**: Configure `rustup` in `[tools]`, not `rust`. The `rustup` version is the version of the toolchain manager itself, not the Rust compiler version. Use `vx cargo` / `vx rustc` in your scripts.
+
+---
+
+### `[providers]`
+
+Explicit schema-v1 Rez runtime bundle sources per provider. Use `[providers.<name>]` in project `vx.toml` or user `~/.vx/config/config.toml` when consuming independently built Rez runtime packages from a local directory, `file://` repository, or authenticated HTTPS artifact server without modifying `provider.star`.
+
+```toml
+[providers.python]
+source = "https://artifacts.example.com/rez/python"
+token_env = "ORG_ARTIFACT_TOKEN"
+
+[providers.python.release_tags]
+"3.7.9" = "python-3.7.9-studio.1"
+
+[tools]
+python = "3.7.9"
+```
+
+Single-version projects can also use the `[tools.<name>]` shorthand (`source`, `build`, `token_env`). Custom sources isolate installations under `~/.vx/store/<provider>-rez-<hash>/<version>`, verify SHA-256 digests from `index.json` / `.sha256`, and never embed tokens in `vx.toml` or `vx.lock`.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `source` | string | Base HTTPS/HTTP URL, `file://` URL, or local directory path (`""` clears an inherited user source) |
+| `versions_url` | string | Optional catalog `index.json` or GitHub releases API URL |
+| `build` | string | Optional immutable release/build tag for single-build overrides |
+| `release_tags` | table | Optional map of upstream runtime `version -> immutable release/build tag` |
+| `token_env` | string | Optional environment variable name providing a bearer token for `source`'s origin |
 
 ---
 

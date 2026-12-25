@@ -9,6 +9,7 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 pub enum ToolVersion {
     /// Simple version string
     Simple(String),
@@ -52,4 +53,17 @@ pub struct ToolConfig {
     /// Used by MSVC provider for fine-grained control over package selection.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exclude_patterns: Option<Vec<String>>,
+
+    /// Optional explicit Rez bundle artifact source URL or local directory path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+
+    /// Optional immutable build / release tag distinct from `version`
+    /// (e.g. `version = "3.7.9"`, `build = "python-3.7.9-org.1"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+
+    /// Optional environment variable name supplying a bearer token for `source`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
 }

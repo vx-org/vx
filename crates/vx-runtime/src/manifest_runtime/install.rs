@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 use vx_system_pm::{PackageInstallSpec, PackageManagerRegistry};
 
 use crate::runtime::install_impl::InstallLock;
-use crate::{InstallResult, RuntimeContext, platform::Platform};
+use crate::{InstallResult, Runtime, RuntimeContext, platform::Platform};
 
 use super::ManifestDrivenRuntime;
 use super::integrity;
@@ -202,7 +202,11 @@ impl ManifestDrivenRuntime {
                 ctx,
             )
         {
-            let exe_path = if let Some(layout) = layout_hint {
+            let exe_path = if let Ok(Some(resolved)) =
+                self.get_executable_path_for_version(version, ctx).await
+            {
+                resolved
+            } else if let Some(layout) = layout_hint {
                 self.resolve_exe_path_from_layout(install_path, layout)
             } else {
                 install_path.join(vx_paths::with_executable_extension(&self.executable))
@@ -229,7 +233,6 @@ impl ManifestDrivenRuntime {
             rez_payload_paths(install_path, ctx)?
         };
 
-        ctx.fs.create_dir_all(&staging_root)?;
         let mut extra_metadata = HashMap::new();
         let layout_sha256 = layout_hint
             .and_then(|layout| layout.get("sha256"))
@@ -281,6 +284,7 @@ impl ManifestDrivenRuntime {
         } else {
             None
         };
+        ctx.fs.create_dir_all(&staging_root)?;
         let download_result = self
             .download_layout_sources(
                 &descriptor.url,
@@ -293,10 +297,72 @@ impl ManifestDrivenRuntime {
         let source = match download_result {
             Ok(source) => source,
             Err(error) => {
-                let _ = ctx.fs.remove_dir_all(&staging_root);
+                cleanup_failed_staging(&staging_root, ctx);
                 return Err(error);
             }
         };
+
+        // For Rez bundle assets with an active rez_bundle() contract, verify
+        // that the target platform/arch/ABI solves and resolves the program
+        // inside staging_root before committing to the store.
+        #[cfg(feature = "rez-bundles")]
+        if is_rez_asset && let Some(ref rez_bundle_fn) = self.rez_bundle_fn {
+            let validate_rez = async {
+                let Some(request) = rez_bundle_fn(version.to_string()).await? else {
+                    return Ok::<(), anyhow::Error>(());
+                };
+                if request.bundle_schema_version != 1 {
+                    anyhow::bail!(
+                        "unsupported Rez bundle schema version: {}",
+                        request.bundle_schema_version
+                    );
+                }
+                let staging_repo = if request.repository.is_absolute() {
+                    if request.repository == install_path {
+                        staging_root.clone()
+                    } else if let Ok(rel) = request.repository.strip_prefix(install_path) {
+                        staging_root.join(rel)
+                    } else {
+                        staging_root.clone()
+                    }
+                } else {
+                    staging_root.join(&request.repository)
+                };
+                if let Some(ref required) = request.required_package_path
+                    && !staging_repo.join(required).is_file()
+                {
+                    anyhow::bail!(
+                        "Rez bundle archive is missing required package definition {}",
+                        required.display()
+                    );
+                }
+                let resolve_request = vx_rez_adapter::ResolveRequest::new(
+                    request.requirements.iter().map(String::as_str),
+                )
+                .package_paths([staging_repo])
+                .target(&request.platform, &request.architecture);
+                let resolved = vx_rez_adapter::RezAdapter::new()
+                    .resolve_env_async(&resolve_request)
+                    .await
+                    .map_err(|error| anyhow::anyhow!("Rez bundle activation failed: {error}"))?;
+                let resolved_env: HashMap<String, String> =
+                    resolved.environment.into_iter().collect();
+                if super::resolve_on_environment_path(&request.program, &resolved_env).is_none() {
+                    anyhow::bail!(
+                        "Rez bundle program was not found for target {}/{}: {}",
+                        request.platform,
+                        request.architecture,
+                        request.program.display()
+                    );
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = validate_rez {
+                cleanup_failed_staging(&staging_root, ctx);
+                return Err(error);
+            }
+        }
 
         // Carry Rez payloads into the staged install before publishing the
         // portable receipt, so a partial copy never leaves a valid completion
@@ -329,7 +395,7 @@ impl ManifestDrivenRuntime {
                 .write(&staging_root.join(INSTALL_COMPLETE_MARKER), "1")
         })();
         if let Err(error) = staged {
-            let _ = ctx.fs.remove_dir_all(&staging_root);
+            cleanup_failed_staging(&staging_root, ctx);
             return Err(error);
         }
 
@@ -359,11 +425,14 @@ impl ManifestDrivenRuntime {
             )
         })?;
 
-        let exe_path = if let Some(layout) = layout_hint {
-            self.resolve_exe_path_from_layout(install_path, layout)
-        } else {
-            install_path.join(vx_paths::with_executable_extension(&self.executable))
-        };
+        let exe_path =
+            if let Ok(Some(resolved)) = self.get_executable_path_for_version(version, ctx).await {
+                resolved
+            } else if let Some(layout) = layout_hint {
+                self.resolve_exe_path_from_layout(install_path, layout)
+            } else {
+                install_path.join(vx_paths::with_executable_extension(&self.executable))
+            };
         Ok(InstallResult::success(
             install_path.to_path_buf(),
             exe_path,
@@ -703,6 +772,16 @@ fn rez_payload_paths(install_path: &Path, ctx: &crate::RuntimeContext) -> Result
         paths.push(integrity::REZ_ARTIFACT_RECEIPT_FILE.to_string());
     }
     Ok(paths)
+}
+
+fn cleanup_failed_staging(staging_root: &Path, ctx: &crate::RuntimeContext) {
+    let _ = ctx.fs.remove_dir_all(staging_root);
+    if let Some(runtime_store) = staging_root.parent() {
+        let _ = std::fs::remove_dir(runtime_store);
+        if let Some(store_root) = runtime_store.parent() {
+            let _ = std::fs::remove_dir(store_root);
+        }
+    }
 }
 
 fn copy_tree(source: &Path, target: &Path, ctx: &crate::RuntimeContext) -> Result<()> {

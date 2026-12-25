@@ -862,7 +862,7 @@ impl<'a> EnvironmentManager<'a> {
                 .filter_map(|e| e.ok())
                 .filter(|e| e.path().is_dir())
                 .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|name| !excluded.iter().any(|skip| skip == name))
+                .filter(|name| !name.contains("-rez-") && !excluded.iter().any(|skip| skip == name))
                 .collect(),
             Err(_) => Vec::new(),
         };

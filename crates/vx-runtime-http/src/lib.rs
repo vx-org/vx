@@ -20,7 +20,10 @@ mod context;
 mod http_client;
 mod installer;
 
-pub use context::{create_runtime_context, create_runtime_context_with_base};
+pub use context::{
+    create_runtime_context, create_runtime_context_with_auth, create_runtime_context_with_base,
+    create_runtime_context_with_base_and_auth,
+};
 pub use http_client::RealHttpClient;
 pub use installer::RealInstaller;
 

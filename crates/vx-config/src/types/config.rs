@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{
     AiConfig, CheckConfig, ContainerConfig, DependenciesConfig, DocsConfig, EnvConfig, HooksConfig,
-    ProjectConfig, PythonConfig, RemoteConfig, ScriptConfig, SecurityConfig, ServiceConfig,
-    SettingsConfig, SetupConfig, TeamConfig, TelemetryConfig, TestConfig, ToolConfig, ToolVersion,
-    VersioningConfig,
+    ProjectConfig, ProviderSourceConfig, PythonConfig, RemoteConfig, ScriptConfig, SecurityConfig,
+    ServiceConfig, SettingsConfig, SetupConfig, TeamConfig, TelemetryConfig, TestConfig,
+    ToolConfig, ToolVersion, VersioningConfig,
 };
 
 /// Tools included/skipped for a platform, with skip reasons.
@@ -38,6 +38,10 @@ pub struct VxConfig {
     /// This field is merged into `tools` during deserialization
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub runtimes: HashMap<String, ToolVersion>,
+
+    /// Explicit provider artifact source configurations (`[providers.<name>]`)
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub providers: HashMap<String, ProviderSourceConfig>,
 
     /// Python environment configuration
     #[serde(skip_serializing_if = "Option::is_none")]

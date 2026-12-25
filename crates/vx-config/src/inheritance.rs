@@ -182,6 +182,11 @@ impl InheritanceManager {
             result.tools.insert(name.clone(), version.clone());
         }
 
+        // Merge provider artifact sources
+        for (name, provider) in &child.providers {
+            result.providers.insert(name.clone(), provider.clone());
+        }
+
         // Merge scripts
         for (name, script) in &child.scripts {
             result.scripts.insert(name.clone(), script.clone());

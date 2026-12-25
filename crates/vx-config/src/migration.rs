@@ -253,9 +253,7 @@ impl ConfigMigrator {
                         version,
                         postinstall,
                         os,
-                        install_env: None,
-                        components: None,
-                        exclude_patterns: None,
+                        ..Default::default()
                     })
                 } else {
                     warnings.push(format!("tools.{}: invalid value, skipped", name));
