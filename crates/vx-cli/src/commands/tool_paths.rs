@@ -34,21 +34,59 @@ pub async fn installed_rez_bundles(
     ordered.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     let mut bundles = Vec::new();
     for spec in ordered {
-        let Some(runtime) = registry.get_runtime(&spec.name) else {
+        let runtime = registry.get_runtime(&spec.name).or_else(|| {
+            registry
+                .providers()
+                .into_iter()
+                .flat_map(|p| p.runtimes())
+                .find(|rt| rt.store_name() == spec.name)
+        });
+        let Some(runtime) = runtime else {
+            crate::registry::ensure_valid_rez_source(&spec.name)?;
             continue;
         };
+        crate::registry::ensure_valid_rez_source(&spec.name)?;
+        crate::registry::ensure_valid_rez_source(runtime.name())?;
         // Use the project resolver for partial and wildcard pins just as dev
         // does for provider hooks. Only activate an exact installed directory.
-        let version = global_registry()
-            .await
-            .get(runtime.store_name())
-            .and_then(|handle| handle.resolve_installed_version(&spec.version).ok())
-            .unwrap_or_else(|| spec.version.clone());
+        let version =
+            resolve_installed_version_for_runtime(runtime.as_ref(), context, &spec.version).await;
         if let Some(bundle) = runtime.installed_rez_bundle(&version, context).await? {
             bundles.push(bundle);
         }
     }
     Ok(bundles)
+}
+
+async fn resolve_installed_version_for_runtime(
+    runtime: &dyn Runtime,
+    ctx: &RuntimeContext,
+    version: &str,
+) -> String {
+    if let Some(resolved) = global_registry()
+        .await
+        .get(runtime.store_name())
+        .and_then(|handle| handle.resolve_installed_version(version).ok())
+    {
+        return resolved;
+    }
+    if version == "latest" || version == "*" {
+        return runtime
+            .installed_versions(ctx)
+            .await
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .unwrap_or_else(|| version.to_string());
+    }
+    if let Ok(installed) = runtime.installed_versions(ctx).await
+        && !installed.iter().any(|v| v == version)
+        && let Some(matched) = installed
+            .into_iter()
+            .find(|v| v.starts_with(&format!("{version}.")))
+    {
+        return matched;
+    }
+    version.to_string()
 }
 
 /// Build the [`RuntimeSpec`] used to place one declared tool on the PATH.
@@ -60,7 +98,8 @@ pub async fn build_runtime_spec(
     ctx: &RuntimeContext,
     tool: &str,
     version: &str,
-) -> RuntimeSpec {
+) -> anyhow::Result<RuntimeSpec> {
+    crate::registry::ensure_valid_rez_source(tool)?;
     let mut bin_dirs: Vec<String> = vec!["bin".to_string()];
 
     let providers = registry.providers();
@@ -73,13 +112,17 @@ pub async fn build_runtime_spec(
             .map(|s| s.to_string())
             .collect();
 
-        if let Some(bin_dir) = resolve_bin_dir(runtime.as_ref(), ctx, tool, version).await {
-            return RuntimeSpec::with_bin_dirs(tool, version, bin_dirs)
-                .set_resolved_bin_dir(bin_dir);
+        let store_name = runtime.store_name();
+        if let Some(bin_dir) = resolve_bin_dir(runtime.as_ref(), ctx, tool, version).await? {
+            return Ok(RuntimeSpec::with_bin_dirs(store_name, version, bin_dirs)
+                .set_resolved_bin_dir(bin_dir));
+        }
+        if crate::registry::active_rez_source_for_tool(tool).is_some() {
+            return Ok(RuntimeSpec::with_bin_dirs(store_name, version, bin_dirs));
         }
     }
 
-    RuntimeSpec::with_bin_dirs(tool, version, bin_dirs)
+    Ok(RuntimeSpec::with_bin_dirs(tool, version, bin_dirs))
 }
 
 /// Resolve the directory that should be prepended to PATH for one tool.
@@ -88,12 +131,32 @@ async fn resolve_bin_dir(
     ctx: &RuntimeContext,
     tool: &str,
     version: &str,
-) -> Option<PathBuf> {
+) -> anyhow::Result<Option<PathBuf>> {
+    let custom_source = match crate::registry::active_rez_source_for_tool(tool) {
+        Some(Ok(source)) => Some(source),
+        Some(Err(err)) => return Err(anyhow::anyhow!("{err}")),
+        None => None,
+    };
+    let effective_version = resolve_installed_version_for_runtime(runtime, ctx, version).await;
+
     // 1. vx-managed install inside the store.
-    if let Ok(Some(exe_path)) = runtime.get_executable_path_for_version(version, ctx).await
-        && let Some(bin_dir) = exe_path.parent()
+    match runtime
+        .get_executable_path_for_version(&effective_version, ctx)
+        .await
     {
-        return Some(bin_dir.to_path_buf());
+        Ok(Some(exe_path)) => {
+            if let Some(bin_dir) = exe_path.parent() {
+                return Ok(Some(bin_dir.to_path_buf()));
+            }
+        }
+        Ok(None) => {}
+        Err(err) if custom_source.is_some() => return Err(err),
+        Err(_) => {}
+    }
+
+    // Explicit custom Rez sources never fall back to host PATH or system_paths globs.
+    if custom_source.is_some() {
+        return Ok(None);
     }
 
     // 2. System-detected install. Only reached when the tool would otherwise be
@@ -102,11 +165,13 @@ async fn resolve_bin_dir(
     //    PATH keeps its existing resolution. This prevents a system copy from
     //    shadowing the version pinned in vx.toml.
     if find_system_tool(tool).is_some() {
-        return None;
+        return Ok(None);
     }
 
-    let executable = find_system_executable(tool).await?;
-    executable.parent().map(|dir| dir.to_path_buf())
+    let Some(executable) = find_system_executable(tool).await else {
+        return Ok(None);
+    };
+    Ok(executable.parent().map(|dir| dir.to_path_buf()))
 }
 
 /// Locate a system-installed executable via `provider.star::runtimes[].system_paths`.

@@ -213,6 +213,9 @@ exclude_patterns = ["Microsoft.VisualStudio.Component.VC.Llvm*"]
 | `install_env` | table | 安装期间设置的环境变量 |
 | `components` | string[] | 要安装的可选组件（如 MSVC: `spectre`、`mfc`、`atl`、`asan`、`cli`） |
 | `exclude_patterns` | string[] | 安装时要排除的包 ID 模式 |
+| `source` | string | 显式配置的 schema-v1 Rez 运行时产物源 URL 或本地目录路径（设为空串 `""` 可清除继承的用户级源） |
+| `build` | string | 可选的不可变构建/发布标签（默认为 `<tool>-<version>`） |
+| `token_env` | string | 可选的访问令牌环境变量名（用于认证 HTTPS 源，切勿填入明文令牌） |
 
 如果未指定 `os`，运行时会在所有平台上安装。指定后，vx 仅在列出的操作系统上安装。
 
@@ -228,6 +231,34 @@ exclude_patterns = ["Microsoft.VisualStudio.Component.VC.Llvm*"]
 | 通道 | `"stable"` | 发布通道（如 Rust: `stable`、`nightly`、`beta`） |
 
 > **Rust 说明**: 在 `[tools]` 中配置 `rustup`，而不是 `rust`。`rustup` 版本是工具链管理器本身的版本，不是 Rust 编译器版本。在脚本中使用 `vx cargo` / `vx rustc`。
+
+---
+
+### `[providers]`
+
+按 Provider 显式配置独立构建的 schema-v1 Rez 运行时包源。可在项目级 `vx.toml` 或用户级 `~/.vx/config/config.toml` 中将运行时指向本地目录、`file://` 仓库或受认证的 HTTPS 产物服务，无需修改内置 `provider.star`。
+
+```toml
+[providers.python]
+source = "https://artifacts.example.com/rez/python"
+token_env = "ORG_ARTIFACT_TOKEN"
+
+[providers.python.release_tags]
+"3.7.9" = "python-3.7.9-studio.1"
+
+[tools]
+python = "3.7.9"
+```
+
+单版本项目也可直接在 `[tools.<name>]` 下使用 `source`、`build`、`token_env` 简写。自定义源会将包隔离安装在 `~/.vx/store/<provider>-rez-<hash>/<version>`，强制校验 `index.json` / `.sha256` 摘要，且绝不在 `vx.toml` 或 `vx.lock` 中写入访问令牌。
+
+| 字段 | 类型 | 描述 |
+|------|------|------|
+| `source` | string | HTTPS/HTTP 基础 URL、`file://` URL 或本地目录路径（`""` 可清除继承的用户级源） |
+| `versions_url` | string | 可选的目录索引 `index.json` 或 GitHub Releases API URL |
+| `build` | string | 单构建覆盖时的不可变发布/构建标签 |
+| `release_tags` | table | 上游运行时版本号到不可变发布/构建标签的映射表 |
+| `token_env` | string | 提供该源同源 Bearer 令牌的环境变量名 |
 
 ---
 

@@ -34,7 +34,10 @@ pub use bridge::{
     make_download_url_fn, make_execute_path_fn, make_fetch_versions_fn, make_install_layout_fn,
     make_version_info_fn_owned,
 };
-pub use builder::{build_runtimes, create_provider};
+pub use builder::{
+    build_runtimes, build_runtimes_with_rez_source, create_invalid_source_provider,
+    create_provider, create_provider_with_rez_source,
+};
 use cache::{ANALYSIS_CACHE, AnalysisCacheEntry, sha256_bytes};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -69,6 +72,9 @@ pub struct StarlarkProvider {
 
     /// SHA256 hash of the script content (for incremental analysis cache)
     pub(super) script_hash: [u8; 32],
+
+    /// Optional explicit Rez bundle artifact source configured for this provider
+    pub(super) rez_source: Option<vx_runtime::RezSourceInfo>,
 }
 
 impl StarlarkProvider {
@@ -106,6 +112,7 @@ impl StarlarkProvider {
                     vx_home,
                     script_content: Arc::new(content),
                     script_hash: entry.script_hash,
+                    rez_source: None,
                 });
             }
         }
@@ -121,6 +128,7 @@ impl StarlarkProvider {
             vx_home,
             script_content: Arc::new(content),
             script_hash,
+            rez_source: None,
         };
 
         {
@@ -183,6 +191,7 @@ impl StarlarkProvider {
                     vx_home,
                     script_content: Arc::new(content),
                     script_hash: entry.script_hash,
+                    rez_source: None,
                 });
             }
         }
@@ -198,6 +207,7 @@ impl StarlarkProvider {
             vx_home,
             script_content: Arc::new(content),
             script_hash,
+            rez_source: None,
         };
 
         {
@@ -252,6 +262,30 @@ impl StarlarkProvider {
             .collect()
     }
 
+    /// Attach an explicit Rez bundle artifact source to this provider.
+    pub fn with_rez_source(mut self, source: vx_runtime::RezSourceInfo) -> Self {
+        self.rez_source = Some(source);
+        self
+    }
+
+    /// Attach an optional Rez bundle artifact source to this provider.
+    pub fn with_rez_source_opt(mut self, source: Option<vx_runtime::RezSourceInfo>) -> Self {
+        self.rez_source = source;
+        self
+    }
+
+    /// Inspect the configured Rez bundle artifact source, if any.
+    pub fn rez_source(&self) -> Option<&vx_runtime::RezSourceInfo> {
+        self.rez_source.as_ref()
+    }
+
+    pub(super) fn base_context(&self) -> ProviderContext {
+        ProviderContext::new(&self.meta.name, self.vx_home.clone())
+            .with_description(&self.meta.description)
+            .with_sandbox(self.sandbox.clone())
+            .with_rez_source_opt(self.rez_source.clone())
+    }
+
     // ── Public provider functions ─────────────────────────────────────────────
 
     /// Call the `fetch_versions` function
@@ -268,9 +302,7 @@ impl StarlarkProvider {
         &self,
         runtime_name: Option<&str>,
     ) -> Result<Vec<VersionInfo>> {
-        let mut ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone());
+        let mut ctx = self.base_context();
         if let Some(name) = runtime_name {
             ctx = ctx.with_runtime_name(name);
         }
@@ -279,10 +311,7 @@ impl StarlarkProvider {
 
     /// Call the `install` function
     pub async fn install(&self, version: &str) -> Result<InstallResult> {
-        let ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let ctx = self.base_context().with_version(version);
         self.execute_install(&ctx, version).await
     }
 
@@ -293,10 +322,7 @@ impl StarlarkProvider {
     ///
     /// Also tries `prepare_environment` as a fallback for forward compatibility.
     pub async fn environment(&self, version: &str) -> Result<Vec<EnvOp>> {
-        let ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let ctx = self.base_context().with_version(version);
         self.execute_prepare_environment(&ctx, version).await
     }
 
@@ -312,9 +338,8 @@ impl StarlarkProvider {
         version: &str,
         runtime_name: &str,
     ) -> Result<Option<vx_runtime::RezBundleRequest>> {
-        let ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
+        let ctx = self
+            .base_context()
             .with_runtime_name(runtime_name)
             .with_version(version);
         let engine = StarlarkEngine::new();
@@ -413,6 +438,21 @@ impl StarlarkProvider {
         {
             request = request.with_required_package_path(marker);
         }
+        if let Some(args) = value.get("program_args").and_then(|v| v.as_array()) {
+            let parsed_args = args
+                .iter()
+                .map(|arg| {
+                    arg.as_str().map(str::to_string).ok_or_else(|| {
+                        Error::EvalError(
+                            "rez_bundle.program_args must contain string arguments".to_string(),
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if !parsed_args.is_empty() {
+                request = request.with_program_args(parsed_args);
+            }
+        }
         request = request.with_integrity_urls(
             asset
                 .get("checksum_url")
@@ -435,10 +475,7 @@ impl StarlarkProvider {
     /// Returns `None` if the provider uses 1:1 version mapping (the default).
     /// Returns `Some(VersionInfoResult)` for toolchain-managed tools like Rust.
     pub async fn version_info(&self, user_version: &str) -> Result<Option<VersionInfoResult>> {
-        let ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(user_version);
+        let ctx = self.base_context().with_version(user_version);
         self.execute_version_info(&ctx, user_version).await
     }
 
@@ -470,20 +507,22 @@ impl StarlarkProvider {
         // This is needed by providers like python-build-standalone where the
         // download URL requires a date-based release tag (e.g. "20240107").
         // The build tag is stored in VersionInfo.date by transform_python_build_standalone.
-        let mut version_date = self.lookup_version_date(version, runtime_name).await;
+        let mut version_date = if self.rez_source.is_some() {
+            None
+        } else {
+            self.lookup_version_date(version, runtime_name).await
+        };
 
         // If version_date is not in cache, trigger a fetch_versions call to populate it.
         // This handles first-install scenarios, cache expiry, and provider.star updates
         // where the version cache is empty but download_url needs the build tag.
-        if version_date.is_none() {
+        if self.rez_source.is_none() && version_date.is_none() {
             debug!(
                 provider = %self.meta.name,
                 version = %version,
                 "version_date not in cache, triggering fetch_versions to populate"
             );
-            let mut fetch_ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-                .with_description(&self.meta.description)
-                .with_sandbox(self.sandbox.clone());
+            let mut fetch_ctx = self.base_context();
             if let Some(name) = runtime_name {
                 fetch_ctx = fetch_ctx.with_runtime_name(name);
             }
@@ -501,10 +540,7 @@ impl StarlarkProvider {
             }
         }
 
-        let mut ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let mut ctx = self.base_context().with_version(version);
 
         if let Some(platform) = platform {
             ctx = ctx.with_platform(platform);
@@ -528,11 +564,13 @@ impl StarlarkProvider {
         // Keep descriptor resolution on the same version-date recovery path as
         // download_url(). python-build-standalone needs this date to construct
         // its release asset URL on a cold version-cache install.
-        let mut version_date = self.lookup_version_date(version, runtime_name).await;
-        if version_date.is_none() {
-            let mut fetch_ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-                .with_description(&self.meta.description)
-                .with_sandbox(self.sandbox.clone());
+        let mut version_date = if self.rez_source.is_some() {
+            None
+        } else {
+            self.lookup_version_date(version, runtime_name).await
+        };
+        if self.rez_source.is_none() && version_date.is_none() {
+            let mut fetch_ctx = self.base_context();
             if let Some(name) = runtime_name {
                 fetch_ctx = fetch_ctx.with_runtime_name(name);
             }
@@ -548,10 +586,7 @@ impl StarlarkProvider {
             }
         }
 
-        let mut ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let mut ctx = self.base_context().with_version(version);
         if let Some(platform) = platform {
             ctx = ctx.with_platform(platform);
         }
@@ -573,14 +608,13 @@ impl StarlarkProvider {
         runtime_name: Option<&str>,
         platform: Option<&PlatformInfo>,
     ) -> Result<Option<vx_runtime::manifest_runtime::DownloadDescriptor>> {
-        let mut ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let mut ctx = self.base_context().with_version(version);
         if let Some(platform) = platform {
             ctx = ctx.with_platform(platform);
         }
-        if let Some(date) = self.lookup_version_date(version, runtime_name).await {
+        if self.rez_source.is_none()
+            && let Some(date) = self.lookup_version_date(version, runtime_name).await
+        {
             ctx = ctx.with_version_date(date);
         }
         if let Some(name) = runtime_name {
@@ -600,10 +634,7 @@ impl StarlarkProvider {
         version: &str,
         runtime_name: Option<&str>,
     ) -> Result<Option<InstallLayout>> {
-        let mut ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let mut ctx = self.base_context().with_version(version);
         if let Some(name) = runtime_name {
             ctx = ctx.with_runtime_name(name);
         }
@@ -626,10 +657,7 @@ impl StarlarkProvider {
         version: &str,
         runtime_name: Option<&str>,
     ) -> Result<Option<serde_json::Value>> {
-        let mut ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let mut ctx = self.base_context().with_version(version);
         if let Some(name) = runtime_name {
             ctx = ctx.with_runtime_name(name);
         }
@@ -642,18 +670,13 @@ impl StarlarkProvider {
         version: &str,
         install_dir: &Path,
     ) -> Result<Vec<PostExtractAction>> {
-        let ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let ctx = self.base_context().with_version(version);
         self.execute_post_extract(&ctx, version, install_dir).await
     }
 
     /// Call the `pre_run` function and resolve the returned action list
     pub async fn pre_run(&self, args: &[String], executable: &Path) -> Result<Vec<PreRunAction>> {
-        let ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone());
+        let ctx = self.base_context();
         self.execute_pre_run(&ctx, args, executable).await
     }
 
@@ -676,10 +699,7 @@ impl StarlarkProvider {
         version: &str,
         runtime_name: Option<&str>,
     ) -> Result<Vec<serde_json::Value>> {
-        let mut ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let mut ctx = self.base_context().with_version(version);
         if let Some(name) = runtime_name {
             ctx = ctx.with_runtime_name(name);
         }
@@ -696,10 +716,7 @@ impl StarlarkProvider {
     /// This enables per-tool customization of uninstall behavior while keeping
     /// the default (directory removal) as a safe fallback in `ProviderHandle`.
     pub async fn uninstall(&self, version: &str) -> Result<bool> {
-        let ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let ctx = self.base_context().with_version(version);
         self.execute_uninstall(&ctx, version).await
     }
 

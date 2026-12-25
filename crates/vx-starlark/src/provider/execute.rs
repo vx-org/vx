@@ -24,6 +24,30 @@ fn archive_layout_field<T: serde::de::DeserializeOwned + Default>(
 }
 
 impl StarlarkProvider {
+    fn call_with_rez_override(
+        &self,
+        engine: &StarlarkEngine,
+        ctx: &ProviderContext,
+        rez_fn: &str,
+        default_fn: &str,
+        args: &[serde_json::Value],
+    ) -> Result<serde_json::Value> {
+        if ctx.rez_source.is_some() {
+            match engine.call_function(&self.script_path, &self.script_content, rez_fn, ctx, args) {
+                Ok(value) => return Ok(value),
+                Err(Error::FunctionNotFound { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        engine.call_function(
+            &self.script_path,
+            &self.script_content,
+            default_fn,
+            ctx,
+            args,
+        )
+    }
+
     pub(super) async fn execute_install(
         &self,
         ctx: &ProviderContext,
@@ -94,6 +118,12 @@ impl StarlarkProvider {
         ctx: &ProviderContext,
         version: &str,
     ) -> Result<Vec<EnvOp>> {
+        if ctx.rez_source.is_some() {
+            // Custom Rez bundles supply their own environment via package.py activation;
+            // skip portable environment() hooks so vars like GOROOT/JAVA_HOME never point
+            // at the Rez repository root.
+            return Ok(vec![]);
+        }
         let engine = StarlarkEngine::new();
 
         // Try 'environment' first — this is the canonical name used in all provider.star files.
@@ -205,11 +235,11 @@ impl StarlarkProvider {
         version: &str,
     ) -> Result<Option<String>> {
         let engine = StarlarkEngine::new();
-        let result = engine.call_function(
-            &self.script_path,
-            &self.script_content,
-            "download_url",
+        let result = self.call_with_rez_override(
+            &engine,
             ctx,
+            "rez_download_url",
+            "download_url",
             &[serde_json::Value::String(version.to_string())],
         );
         match result {
@@ -265,11 +295,11 @@ impl StarlarkProvider {
         version: &str,
     ) -> Result<Option<vx_runtime::manifest_runtime::DownloadDescriptor>> {
         let engine = StarlarkEngine::new();
-        let json = match engine.call_function(
-            &self.script_path,
-            &self.script_content,
-            "download_url",
+        let json = match self.call_with_rez_override(
+            &engine,
             ctx,
+            "rez_download_url",
+            "download_url",
             &[serde_json::Value::String(version.to_string())],
         ) {
             Ok(json) => json,
@@ -301,11 +331,11 @@ impl StarlarkProvider {
         version: &str,
     ) -> Result<Option<vx_runtime::manifest_runtime::DownloadDescriptor>> {
         let engine = StarlarkEngine::new();
-        let json = match engine.call_function(
-            &self.script_path,
-            &self.script_content,
-            "download_url",
+        let json = match self.call_with_rez_override(
+            &engine,
             ctx,
+            "rez_download_url",
+            "download_url",
             &[serde_json::Value::String(version.to_string())],
         ) {
             Ok(json) => json,
@@ -356,11 +386,11 @@ impl StarlarkProvider {
         version: &str,
     ) -> Result<Option<InstallLayout>> {
         let engine = StarlarkEngine::new();
-        let result = engine.call_function(
-            &self.script_path,
-            &self.script_content,
-            "install_layout",
+        let result = self.call_with_rez_override(
+            &engine,
             ctx,
+            "rez_install_layout",
+            "install_layout",
             &[serde_json::Value::String(version.to_string())],
         );
         match result {
@@ -522,11 +552,11 @@ impl StarlarkProvider {
         version: &str,
     ) -> Result<Option<serde_json::Value>> {
         let engine = StarlarkEngine::new();
-        let result = engine.call_function(
-            &self.script_path,
-            &self.script_content,
-            "install_layout",
+        let result = self.call_with_rez_override(
+            &engine,
             ctx,
+            "rez_install_layout",
+            "install_layout",
             &[serde_json::Value::String(version.to_string())],
         );
         match result {

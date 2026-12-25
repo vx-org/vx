@@ -138,8 +138,8 @@ pub use constraints::{
 pub use manifest_runtime::{
     DetectionConfig as ManifestDetectionConfig, ExecutePathFn, InstallStrategy,
     ManifestDrivenRuntime, PostExtractFn, ProvidedTool, ProviderSource, RezBundleFn,
-    RezBundleRequest, ScriptType, ShellDefinition, SystemDepType, SystemDependency,
-    SystemDepsConfig,
+    RezBundleRequest, RezSourceInfo, ScriptType, ShellDefinition, SourceAuthRule, SystemDepType,
+    SystemDependency, SystemDepsConfig,
 };
 pub use provider_loader::{
     LoadedProvider, ProviderLoader as ManifestProviderLoader, ProviderLoaderConfig,

@@ -163,6 +163,7 @@ impl Resolver {
         let resolved_name = spec.map(|s| s.name.as_str()).unwrap_or(runtime_name);
         let executable_name = spec.map(|s| s.get_executable()).unwrap_or(runtime_name);
         let store_dir_name = self.get_store_directory_name(spec, resolved_name);
+        let custom_source = spec.is_some_and(|s| s.custom_source);
 
         // vx-managed (high priority)
         if self.config.prefer_vx_managed
@@ -171,8 +172,8 @@ impl Resolver {
             return status;
         }
 
-        // system PATH
-        if self.config.fallback_to_system {
+        // system PATH (never used when an explicit custom source is configured)
+        if self.config.fallback_to_system && !custom_source {
             let status = self.check_system_path(executable_name);
             if status.is_available() {
                 return status;
@@ -186,8 +187,10 @@ impl Resolver {
             return status;
         }
 
-        // detection glob paths (last resort)
-        if let Some(status) = self.check_detection_paths(runtime_name, executable_name) {
+        // detection glob paths (last resort, disabled for custom sources)
+        if !custom_source
+            && let Some(status) = self.check_detection_paths(runtime_name, executable_name)
+        {
             return status;
         }
 
@@ -202,6 +205,9 @@ impl Resolver {
         default_name: &'a str,
     ) -> &'a str {
         if let Some(spec) = spec {
+            if let Some(ref store_name) = spec.store_name {
+                return store_name.as_str();
+            }
             // Check if this runtime is bundled with another runtime
             for dep in &spec.dependencies {
                 if let Some(ref provided_by) = dep.provided_by {
@@ -548,6 +554,7 @@ impl Resolver {
         // found via detection paths (e.g., MSVC cl.exe in Visual Studio directories).
         let spec = self.runtime_map.get(runtime_name);
         let store_dir_name = self.get_store_directory_name(spec, runtime_name);
+        let custom_source = spec.is_some_and(|s| s.custom_source);
 
         // Probe locations in priority order and return on first match.
         let candidates: [(&str, Option<PathBuf>); 4] = [
@@ -564,7 +571,7 @@ impl Resolver {
             // 2. system PATH
             (
                 "system PATH",
-                if self.config.fallback_to_system {
+                if self.config.fallback_to_system && !custom_source {
                     self.check_system_path(executable_name)
                         .executable_path()
                         .cloned()
@@ -585,8 +592,12 @@ impl Resolver {
             // 4. detection system_paths (glob patterns from provider.toml, e.g. MSVC)
             (
                 "detection paths",
-                self.check_detection_paths(runtime_name, executable_name)
-                    .and_then(|s| s.executable_path().cloned()),
+                if !custom_source {
+                    self.check_detection_paths(runtime_name, executable_name)
+                        .and_then(|s| s.executable_path().cloned())
+                } else {
+                    None
+                },
             ),
         ];
 

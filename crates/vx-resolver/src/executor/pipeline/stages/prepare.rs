@@ -163,9 +163,16 @@ impl<'a> PrepareStage<'a> {
             plan.primary.name, version_str
         );
 
+        let mut parent_env = runtime_env.clone();
+        if !parent_env.keys().any(|k| k.eq_ignore_ascii_case("PATH"))
+            && let Ok(ambient_path) = std::env::var("PATH")
+        {
+            parent_env.insert("PATH".to_string(), ambient_path);
+        }
+
         let exec_ctx = vx_runtime::ExecutionContext {
             working_dir: std::env::current_dir().ok(),
-            env: runtime_env.clone(),
+            env: parent_env,
             capture_output: false,
             timeout: self.config.execution_timeout,
             executor: Arc::new(vx_runtime::RealCommandExecutor),
@@ -281,6 +288,7 @@ impl<'a> Stage<ExecutionPlan, PreparedExecution> for PrepareStage<'a> {
         let execution_prep = self.try_execution_preparation(&plan, &runtime_env).await?;
         let mut executable_override = None;
         let mut prepared_command_prefix = None;
+        let mut prep_path_prepend: Vec<PathBuf> = Vec::new();
         if let Some(prep) = execution_prep {
             runtime_env.extend(prep.env_vars);
             if !prep.path_prepend.is_empty() {
@@ -290,6 +298,7 @@ impl<'a> Stage<ExecutionPlan, PreparedExecution> for PrepareStage<'a> {
                         reason,
                     },
                 )?;
+                prep_path_prepend = prep.path_prepend;
             }
             executable_override = prep.executable_override;
             prepared_command_prefix = Some(prep.command_prefix);
@@ -382,7 +391,31 @@ impl<'a> Stage<ExecutionPlan, PreparedExecution> for PrepareStage<'a> {
         // would otherwise shadow the rustup toolchain for every child process.
         let vx_tools_path = if plan.config.inherit_vx_path {
             let env_mgr = self.environment_manager();
-            env_mgr.build_vx_tools_path_excluding(&plan.config.delegated_to_system)
+            let mut excluded = plan.config.delegated_to_system.clone();
+            if let Some(spec) = self.resolver.get_spec(&plan.primary.name)
+                && spec.custom_source
+            {
+                excluded.push(plan.primary.name.clone());
+                excluded.push(spec.name.clone());
+                for dep in &spec.dependencies {
+                    if let Some(ref parent) = dep.provided_by {
+                        excluded.push(parent.clone());
+                    }
+                }
+            }
+            let base_tools_path = env_mgr.build_vx_tools_path_excluding(&excluded);
+            if prep_path_prepend.is_empty() {
+                base_tools_path
+            } else {
+                let mut combined: Vec<String> = prep_path_prepend
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                if let Some(base) = base_tools_path {
+                    combined.push(base);
+                }
+                Some(vx_paths::join_paths_simple(&combined))
+            }
         } else {
             None
         };

@@ -89,7 +89,15 @@ _BUNDLE_RELEASES = {"3.7.9": "python-3.7.9"}
 _REZ_SDK = rez_bundle_source(
     "vx-org", "python", "python",
     targets = {key: triple for key, triple in _PBS_TRIPLES.items() if key.endswith("/x64")},
-    programs = {"python": "python"},
+    unsupported_targets = {
+        "x86_64-unknown-linux-musl": "Python Rez bundles require glibc on Linux x64, not musl.",
+        "aarch64-unknown-linux-musl": "Python Rez bundles require glibc on Linux, not musl.",
+        "x86_64-pc-windows-gnu": "Python Rez bundles require the MSVC ABI on Windows.",
+    },
+    programs = {
+        "python": "python",
+        "pip": {"program": "python", "args": ["-m", "pip"]},
+    },
     release_tags = _BUNDLE_RELEASES,
     require_package_payload = True,
 )
@@ -258,12 +266,17 @@ def install_layout(ctx, version):
 # ---------------------------------------------------------------------------
 
 def store_root(ctx):
+    custom = getattr(ctx, "rez_source", None)
+    if custom != None:
+        return ctx.vx_home + "/store/" + custom.store_name
     return ctx.vx_home + "/store/python"
 
 def _uses_rez_bundle(version):
     return version in _BUNDLE_RELEASES and not version.startswith("3.7.")
 
 def get_execute_path(ctx, version):
+    if getattr(ctx, "rez_source", None) != None:
+        return None
     if _uses_rez_bundle(version):
         layout = install_layout(ctx, version)
         if layout:
@@ -281,6 +294,8 @@ def post_install(_ctx, _version):
     return None
 
 def environment(ctx, version):
+    if getattr(ctx, "rez_source", None) != None:
+        return []
     # Do NOT set PYTHONHOME — python-build-standalone is self-contained and
     # auto-detects its prefix.  Setting PYTHONHOME incorrectly causes
     # "ModuleNotFoundError: No module named 'encodings'" (see #696).

@@ -56,9 +56,21 @@ fn check_lock_status(
         return LockStatus::NotFound;
     }
 
+    let mut expected_sources = BTreeMap::new();
+    for name in config_tools.keys() {
+        match crate::registry::active_rez_source_for_tool(name) {
+            Some(Ok(source)) => {
+                expected_sources.insert(name.clone(), (source.source_id, source.identity_hash));
+            }
+            Some(Err(err)) => return LockStatus::LoadError(err),
+            None => {}
+        }
+    }
+
     match LockFile::load(lock_path) {
         Ok(lockfile) => {
-            let inconsistencies = lockfile.check_consistency(config_tools);
+            let inconsistencies =
+                lockfile.check_consistency_with_sources(config_tools, &expected_sources);
             if inconsistencies.is_empty() {
                 LockStatus::UpToDate(lockfile)
             } else {

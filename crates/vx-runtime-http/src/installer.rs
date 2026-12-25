@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
 use std::path::Path;
 use std::time::Duration;
-use vx_runtime::Installer;
+use vx_runtime::manifest_runtime::rez_source::{SourceAuthRule, file_url_to_path};
+use vx_runtime::{HttpClient, Installer};
 
 /// Real installer for downloading and extracting archives
 pub struct RealInstaller {
@@ -26,6 +27,12 @@ impl RealInstaller {
         Self {
             http: RealHttpClient::new().with_download_cache(cache_dir),
         }
+    }
+
+    /// Attach origin-scoped authentication rules for explicitly configured artifact sources.
+    pub fn with_source_auth_rules(mut self, rules: Vec<SourceAuthRule>) -> Self {
+        self.http = self.http.with_source_auth_rules(rules);
+        self
     }
 
     /// Extract filename from response headers and final URL.
@@ -139,6 +146,31 @@ impl RealInstaller {
             }
         }
 
+        // Local file:// source repository: copy directly, verify SHA-256 before caching, and store in DownloadCache for offline reuse.
+        if let Some(local_path) = file_url_to_path(url)? {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            tokio::fs::copy(&local_path, dest).await.with_context(|| {
+                format!(
+                    "failed to read artifact from local source {}",
+                    local_path.display()
+                )
+            })?;
+            self.verify_download(url, dest, expected_sha256)?;
+            if let Some(cache) = &self.http.download_cache
+                && let Err(e) = cache.store(url, dest, None, None, None)
+            {
+                tracing::warn!(url = url, error = %e, "Failed to cache local artifact");
+            }
+            let filename = local_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| s.contains('.') && !s.starts_with('.'))
+                .map(str::to_string);
+            return Ok(filename);
+        }
+
         // Optimize URL with CDN if enabled
         let download_url = self.http.optimize_url(url).await;
         let using_cdn = download_url.as_str() != url;
@@ -154,15 +186,17 @@ impl RealInstaller {
         // This handles transient errors like 502 Bad Gateway from GitHub CDN.
         let url_owned = url.to_string();
         let download_url_owned = download_url.to_string();
-        let client = self.http.client.clone();
 
         let fetch_response = {
             let url_ref = &url_owned;
             let download_url_ref = &download_url_owned;
-            let client_ref = &client;
+            let http_ref = &self.http;
 
             (|| async {
-                let response = client_ref.get(download_url_ref.as_str()).send().await;
+                let response = http_ref
+                    .authorized_get(download_url_ref.as_str())
+                    .send()
+                    .await;
 
                 match response {
                     Ok(resp) if resp.status().is_success() => Ok((resp, using_cdn)),
@@ -174,9 +208,10 @@ impl RealInstaller {
                             original_url = url_ref,
                             "CDN download failed, falling back to original URL"
                         );
-                        let fallback_resp = client_ref.get(url_ref).send().await.map_err(|e| {
-                            DownloadError::retryable(format!("Download failed: {}", e))
-                        })?;
+                        let fallback_resp =
+                            http_ref.authorized_get(url_ref).send().await.map_err(|e| {
+                                DownloadError::retryable(format!("Download failed: {}", e))
+                            })?;
                         if !fallback_resp.status().is_success() {
                             let status = fallback_resp.status();
                             return Err(DownloadError::from_status(status, url_ref));
@@ -194,9 +229,10 @@ impl RealInstaller {
                             original_url = url_ref,
                             "CDN download error, falling back to original URL"
                         );
-                        let fallback_resp = client_ref.get(url_ref).send().await.map_err(|e| {
-                            DownloadError::retryable(format!("Download failed: {}", e))
-                        })?;
+                        let fallback_resp =
+                            http_ref.authorized_get(url_ref).send().await.map_err(|e| {
+                                DownloadError::retryable(format!("Download failed: {}", e))
+                            })?;
                         if !fallback_resp.status().is_success() {
                             let status = fallback_resp.status();
                             return Err(DownloadError::from_status(status, url_ref));
@@ -816,16 +852,9 @@ impl RealInstaller {
             anyhow::bail!("Invalid artifact SHA256: expected exactly 64 hexadecimal characters");
         }
         let checksum = if let Some(checksum_url) = metadata.get("checksum_url") {
-            let text = self
-                .http
-                .client
-                .get(checksum_url)
-                .send()
-                .await
-                .with_context(|| format!("failed to fetch checksum metadata from {checksum_url}"))?
-                .error_for_status()?
-                .text()
-                .await?;
+            let text = self.http.get(checksum_url).await.with_context(|| {
+                format!("failed to fetch checksum metadata from {checksum_url}")
+            })?;
             Some(integrity::parse_checksum_text(&text, artifact_url)?)
         } else {
             None
@@ -833,14 +862,9 @@ impl RealInstaller {
         let index = if let Some(index_url) = metadata.get("index_url") {
             let value = self
                 .http
-                .client
-                .get(index_url)
-                .send()
+                .get_json_value(index_url)
                 .await
-                .with_context(|| format!("failed to fetch artifact index from {index_url}"))?
-                .error_for_status()?
-                .json::<serde_json::Value>()
-                .await?;
+                .with_context(|| format!("failed to fetch artifact index from {index_url}"))?;
             Some(integrity::find_index_digest(&value, artifact_url)?)
         } else {
             None

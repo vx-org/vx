@@ -430,6 +430,23 @@ impl StarlarkEngine {
         let vx_home = ctx.paths.vx_home.to_string_lossy().to_string();
 
         let version = ctx.paths.version.clone().unwrap_or_default();
+        let rez_source = ctx.rez_source.as_ref().map(|source| {
+            let release_tag_pairs: Vec<JsonValue> = source
+                .release_tags
+                .iter()
+                .map(|(ver, tag)| serde_json::json!([ver, tag]))
+                .collect();
+            serde_json::json!({
+                "source_id": source.source_id,
+                "base_url": source.base_url,
+                "versions_url": source.versions_url,
+                "explicit_versions_url": source.explicit_versions_url,
+                "build": source.build.as_deref().unwrap_or(""),
+                "release_tags": release_tag_pairs,
+                "identity_hash": source.identity_hash,
+                "store_name": source.store_name,
+            })
+        });
 
         serde_json::json!({
             // Top-level convenience fields (dot-notation: ctx.name, ctx.install_dir, etc.)
@@ -444,6 +461,8 @@ impl StarlarkEngine {
             // Build tag / release date for the resolved version (e.g. "20240107").
             // Used by providers like python-build-standalone in download_url.
             "version_date": ctx.version_date.as_deref().unwrap_or(""),
+            // Optional explicit Rez bundle artifact source configured by user/project.
+            "rez_source":   rez_source,
 
             // Structured sub-objects
             "platform": {

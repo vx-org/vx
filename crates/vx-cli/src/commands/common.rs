@@ -285,8 +285,21 @@ pub fn check_tool_status(
     tool: &str,
     version: &str,
 ) -> Result<(ToolStatus, Option<PathBuf>, Option<String>)> {
-    // Handle "system" version specially - use system-installed tool
+    let custom_rez_source = match crate::registry::active_rez_source_for_tool(tool) {
+        Some(Ok(source)) => Some(source),
+        Some(Err(err)) => return Err(anyhow::anyhow!("{err}")),
+        None => None,
+    };
+    let store_tool = custom_rez_source
+        .as_ref()
+        .map(|s| s.store_name.as_str())
+        .unwrap_or(tool);
+
+    // Handle "system" version specially - use system-installed tool (disabled for custom Rez sources)
     if version == "system" {
+        if custom_rez_source.is_some() {
+            return Ok((ToolStatus::NotInstalled, None, None));
+        }
         if let Some(system_path) = find_system_tool(tool) {
             let detected_version = get_system_tool_version(tool);
             return Ok((
@@ -300,7 +313,7 @@ pub fn check_tool_status(
 
     let actual_version = if version == "latest" {
         path_manager
-            .list_store_versions(tool)?
+            .list_store_versions(store_tool)?
             .last()
             .cloned()
             .unwrap_or_else(|| version.to_string())
@@ -309,10 +322,15 @@ pub fn check_tool_status(
     };
 
     // Check store first (exact version match)
-    let store_dir = path_manager.version_store_dir(tool, &actual_version);
+    let store_dir = path_manager.version_store_dir(store_tool, &actual_version);
     if store_dir.exists() {
         let bin_path = find_tool_bin_dir(&store_dir, tool);
         return Ok((ToolStatus::Installed, Some(bin_path), Some(actual_version)));
+    }
+
+    // Custom Rez bundle sources never fall back to alternative stores or host PATH.
+    if custom_rez_source.is_some() {
+        return Ok((ToolStatus::NotInstalled, None, None));
     }
 
     // For tools that use a different version scheme in the store (e.g., Rust stores
@@ -581,9 +599,19 @@ pub fn get_vx_tool_path(
     tool: &str,
     version: &str,
 ) -> Result<Option<PathBuf>> {
+    let custom_rez_source = match crate::registry::active_rez_source_for_tool(tool) {
+        Some(Ok(source)) => Some(source),
+        Some(Err(err)) => return Err(anyhow::anyhow!("{err}")),
+        None => None,
+    };
+    let store_tool = custom_rez_source
+        .as_ref()
+        .map(|s| s.store_name.as_str())
+        .unwrap_or(tool);
+
     let actual_version = if version == "latest" {
         path_manager
-            .list_store_versions(tool)?
+            .list_store_versions(store_tool)?
             .last()
             .cloned()
             .unwrap_or_else(|| version.to_string())
@@ -592,9 +620,13 @@ pub fn get_vx_tool_path(
     };
 
     // Check store
-    let store_dir = path_manager.version_store_dir(tool, &actual_version);
+    let store_dir = path_manager.version_store_dir(store_tool, &actual_version);
     if store_dir.exists() {
         return Ok(Some(find_tool_bin_dir(&store_dir, tool)));
+    }
+
+    if custom_rez_source.is_some() {
+        return Ok(None);
     }
 
     // Check npm-tools

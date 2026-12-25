@@ -7,7 +7,6 @@ use anyhow::Result;
 use std::path::PathBuf;
 use vx_paths::PathManager;
 use vx_runtime::ProviderRegistry;
-use vx_runtime_http::create_runtime_context;
 
 // Re-export types and functions from common.rs
 pub use crate::commands::common::{ToolStatus, find_system_tool, get_vx_tool_path};
@@ -30,6 +29,6 @@ pub fn get_tool_status(
 /// It's used by dev command to delegate to sync for tool installation.
 pub fn get_registry() -> Result<(ProviderRegistry, vx_runtime::RuntimeContext)> {
     let registry = crate::registry::create_registry();
-    let context = create_runtime_context()?;
+    let context = crate::registry::create_context()?;
     Ok((registry, context))
 }

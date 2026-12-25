@@ -70,7 +70,19 @@ def rez_bundle_source(owner, repo, tool, targets = None, unsupported_targets = {
         )
     target_map = targets if targets != None else _DEFAULT_TARGETS
 
-    def fetch_versions(_ctx):
+    def fetch_versions(ctx):
+        custom = getattr(ctx, "rez_source", None)
+        if custom != None:
+            tags = dict(custom.release_tags) if len(custom.release_tags) > 0 else None
+            if not custom.explicit_versions_url and tags != None and len(tags) > 1:
+                return [{"version": v, "stable": True} for v in tags]
+            return {
+                "__type": "fetch_json_versions",
+                "url": custom.versions_url,
+                "transform": "rez_bundle_versions",
+                "tool": tool,
+                "release_tags": tags,
+            }
         return {
             "__type": "fetch_json_versions",
             "url": versions_url,
@@ -92,6 +104,51 @@ def rez_bundle_source(owner, repo, tool, targets = None, unsupported_targets = {
                 "architecture": _rez_arch(ctx),
                 "target": ctx.platform.target,
                 "reason": unsupported_reason or _unsupported_reason(ctx, tool, unsupported_targets),
+            }
+
+        custom = getattr(ctx, "rez_source", None)
+        if custom != None:
+            if len(custom.release_tags) > 0:
+                tags = dict(custom.release_tags)
+                release_tag = tags.get(version)
+                if not release_tag:
+                    return {
+                        "__type": "rez_bundle_asset",
+                        "supported": False,
+                        "platform": platform_key,
+                        "rez_platform": _rez_platform(ctx),
+                        "architecture": _rez_arch(ctx),
+                        "target": ctx.platform.target,
+                        "reason": "Configured Rez source '{}' for {} does not map version {}.".format(
+                            custom.source_id,
+                            tool,
+                            version,
+                        ),
+                    }
+            elif custom.build:
+                release_tag = custom.build
+            else:
+                release_tag = "{}-{}".format(tool, version)
+            asset_name = "{}-{}-{}.rez.tar.zst".format(tool, version, triple)
+            base = custom.base_url.rstrip("/")
+            url = "{}/{}/{}".format(base, release_tag, asset_name)
+            return {
+                "__type": "rez_bundle_asset",
+                "supported": True,
+                "tool": tool,
+                "version": version,
+                "platform": platform_key,
+                "rez_platform": _rez_platform(ctx),
+                "architecture": _rez_arch(ctx),
+                "target": ctx.platform.target,
+                "triple": triple,
+                "release_tag": release_tag,
+                "asset_name": asset_name,
+                "url": url,
+                "checksum_url": url + ".sha256",
+                "index_url": "{}/{}/index.json".format(base, release_tag),
+                "bundle_schema_version": bundle_schema_version,
+                "source_id": custom.source_id,
             }
 
         release_tag = (release_tags.get(version) if release_tags != None
@@ -133,16 +190,27 @@ def rez_bundle_source(owner, repo, tool, targets = None, unsupported_targets = {
 
     def rez_bundle(ctx, version):
         runtime_name = ctx.runtime_name if ctx.runtime_name else tool
-        program = programs.get(runtime_name, runtime_name)
-        enabled = published and (len(programs) == 0 or runtime_name in programs)
-        if release_tags != None:
-            enabled = enabled and version in release_tags
+        entry = programs.get(runtime_name, runtime_name)
+        if type(entry) == "dict":
+            program = entry.get("program", runtime_name)
+            program_args = entry.get("args", [])
+        else:
+            program = entry
+            program_args = []
+        custom = getattr(ctx, "rez_source", None)
+        if custom != None:
+            enabled = len(programs) == 0 or runtime_name in programs
+            required_package_path = None
+        else:
+            enabled = published and (len(programs) == 0 or runtime_name in programs)
+            if release_tags != None:
+                enabled = enabled and version in release_tags
+            # The bundle's own package definition is the cheapest reliable marker
+            # that a Rez repository (not a portable payload) is installed here.
+            required_package_path = "{}/{}/package.py".format(tool, version) if require_package_payload else None
         rez_platform = _rez_platform(ctx)
         rez_arch = _rez_arch(ctx)
         asset = download_url(ctx, version)
-        # The bundle's own package definition is the cheapest reliable marker
-        # that a Rez repository (not a portable payload) is installed here.
-        required_package_path = "{}/{}/package.py".format(tool, version) if require_package_payload else None
         return {
             "__type": "rez_bundle_request",
             "enabled": enabled,
@@ -155,6 +223,7 @@ def rez_bundle_source(owner, repo, tool, targets = None, unsupported_targets = {
                 "arch-{}".format(rez_arch),
             ],
             "program": program,
+            "program_args": program_args,
             "asset": asset,
         }
 

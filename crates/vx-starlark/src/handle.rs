@@ -178,6 +178,26 @@ impl ProviderHandle {
         }
     }
 
+    /// Attach an explicit Rez bundle artifact source override to this handle.
+    pub fn with_rez_source(mut self, source: vx_runtime::RezSourceInfo) -> Self {
+        let updated = (*self.star).clone().with_rez_source(source);
+        self.star = Arc::new(updated);
+        self
+    }
+
+    /// Attach an optional Rez bundle artifact source override to this handle.
+    pub fn with_rez_source_opt(mut self, source: Option<vx_runtime::RezSourceInfo>) -> Self {
+        if let Some(source) = source {
+            self = self.with_rez_source(source);
+        }
+        self
+    }
+
+    /// Inspect the configured Rez bundle artifact source override, if any.
+    pub fn rez_source(&self) -> Option<&vx_runtime::RezSourceInfo> {
+        self.star.rez_source()
+    }
+
     // ── Metadata ──────────────────────────────────────────────────────────
 
     /// Provider name
@@ -236,9 +256,8 @@ impl ProviderHandle {
     /// Invalidates the cache for this provider first, then fetches fresh versions.
     /// Useful for `vx versions --refresh <tool>`.
     pub async fn versions_refresh(&self, filter: VersionFilter) -> Result<Vec<VersionInfo>> {
-        // Invalidate cache for this provider
-        let cache = global_version_cache();
-        cache.invalidate(&self.name).await;
+        // Invalidate cache for this provider (including any active custom Rez source keys)
+        self.invalidate_version_cache().await;
         tracing::debug!(provider = %self.name, "Invalidated version cache for refresh");
 
         // Fetch fresh versions (will miss cache and re-fetch)
@@ -251,6 +270,16 @@ impl ProviderHandle {
     pub async fn invalidate_version_cache(&self) {
         let cache = global_version_cache();
         cache.invalidate(&self.name).await;
+        if let Some(source) = self.star.rez_source() {
+            cache
+                .invalidate(&format!("{}#rez-{}", self.name, source.store_name))
+                .await;
+            if let Some(ref rt) = self.runtime_name {
+                cache
+                    .invalidate(&format!("{}/{}#rez-{}", self.name, rt, source.store_name))
+                    .await;
+            }
+        }
         tracing::debug!(provider = %self.name, "Version cache invalidated");
     }
 
@@ -288,6 +317,11 @@ impl ProviderHandle {
             }
         }
 
+        // Custom Rez bundle sources must never silently fall back to host PATH binaries.
+        if self.star.rez_source().is_some() {
+            return vec![];
+        }
+
         // No vx-managed versions found — check if the tool is system-installed.
         // For multi-runtime providers, look up the executable for the specific runtime.
         let exe_name = self.runtime_executable_name();
@@ -307,6 +341,9 @@ impl ProviderHandle {
     /// Check if a specific version is installed
     pub fn is_installed(&self, version: &str) -> bool {
         if version == "system" {
+            if self.star.rez_source().is_some() {
+                return false;
+            }
             let exe_name = self.runtime_executable_name();
             return which::which(&exe_name).is_ok();
         }
@@ -507,6 +544,9 @@ impl ProviderHandle {
     ///
     /// Corresponds to `vx where <tool>` (no version)
     pub fn store_root(&self) -> PathBuf {
+        if let Some(source) = self.star.rez_source() {
+            return self.paths.store_dir.join(&source.store_name);
+        }
         // For multi-runtime providers, use the runtime name as the store directory.
         // e.g. "yazi" within "shell-tools" stores at ~/.vx/store/yazi, not ~/.vx/store/shell-tools
         let store_name = self.runtime_name.as_deref().unwrap_or(&self.name);
@@ -518,6 +558,9 @@ impl ProviderHandle {
     /// Previously this called `store_root(ctx)` in provider.star, but since no
     /// provider.star defines that function, we use the convention directly.
     pub fn store_root_from_star(&self) -> PathBuf {
+        if let Some(source) = self.star.rez_source() {
+            return self.paths.store_dir.join(&source.store_name);
+        }
         self.paths.store_dir.join(&self.name)
     }
 

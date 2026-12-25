@@ -6,6 +6,9 @@ use backon::{ExponentialBuilder, Retryable};
 use std::path::Path;
 use std::time::Duration;
 use vx_runtime::HttpClient;
+use vx_runtime::manifest_runtime::rez_source::{
+    SourceAuthRule, file_url_to_path, is_custom_source_origin, resolve_bearer_token_for_url,
+};
 
 /// Determine whether CDN acceleration should be enabled.
 ///
@@ -44,6 +47,8 @@ pub struct RealHttpClient {
     cdn_enabled: bool,
     /// Download cache for avoiding re-downloads
     pub(crate) download_cache: Option<vx_cache::DownloadCache>,
+    /// Origin-scoped authentication rules for explicitly configured artifact sources
+    pub(crate) source_auth_rules: Vec<SourceAuthRule>,
 }
 
 impl RealHttpClient {
@@ -66,6 +71,7 @@ impl RealHttpClient {
             client: Self::build_client(),
             cdn_enabled,
             download_cache: None,
+            source_auth_rules: Vec::new(),
         }
     }
 
@@ -75,6 +81,7 @@ impl RealHttpClient {
             client: Self::build_client(),
             cdn_enabled: cdn_enabled && cfg!(feature = "cdn-acceleration"),
             download_cache: None,
+            source_auth_rules: Vec::new(),
         }
     }
 
@@ -95,6 +102,7 @@ impl RealHttpClient {
                 .expect("Failed to create HTTP client"),
             cdn_enabled: cdn_enabled && cfg!(feature = "cdn-acceleration"),
             download_cache: None,
+            source_auth_rules: Vec::new(),
         }
     }
 
@@ -116,6 +124,55 @@ impl RealHttpClient {
         self
     }
 
+    /// Attach origin-scoped authentication rules for explicitly configured artifact sources.
+    pub fn with_source_auth_rules(mut self, rules: Vec<SourceAuthRule>) -> Self {
+        self.source_auth_rules = rules;
+        self
+    }
+
+    /// Build a GET request attaching origin-scoped bearer authentication when configured.
+    pub(crate) fn authorized_get(&self, url: &str) -> reqwest::RequestBuilder {
+        let mut req = self.client.get(url);
+        if let Some(token) = resolve_bearer_token_for_url(url, &self.source_auth_rules) {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        req
+    }
+
+    fn is_cacheable_rez_metadata(url: &str) -> bool {
+        let clean = url.split(['?', '#']).next().unwrap_or(url);
+        clean.ends_with(".sha256") || clean.ends_with("/index.json")
+    }
+
+    fn store_metadata_in_cache(&self, url: &str, bytes: &[u8]) {
+        if !Self::is_cacheable_rez_metadata(url) {
+            return;
+        }
+        let Some(ref cache) = self.download_cache else {
+            return;
+        };
+        if let Ok(temp_dir) = tempfile::tempdir() {
+            let temp_file = temp_dir.path().join("meta");
+            if std::fs::write(&temp_file, bytes).is_ok() {
+                let _ = cache.store(url, &temp_file, None, None, None);
+            }
+        }
+    }
+
+    fn read_cached_metadata(&self, url: &str) -> Option<Vec<u8>> {
+        if !Self::is_cacheable_rez_metadata(url) {
+            return None;
+        }
+        let cache = self.download_cache.as_ref()?;
+        match cache.lookup(url) {
+            vx_cache::CacheLookupResult::Hit { path, .. }
+            | vx_cache::CacheLookupResult::NeedsRevalidation { path, .. } => {
+                std::fs::read(path).ok()
+            }
+            vx_cache::CacheLookupResult::Miss => None,
+        }
+    }
+
     /// Check if CDN acceleration is enabled
     pub fn is_cdn_enabled(&self) -> bool {
         self.cdn_enabled
@@ -132,7 +189,11 @@ impl RealHttpClient {
     /// this will return an optimized URL from the best available CDN mirror.
     /// Otherwise, it returns the original URL.
     pub(crate) async fn optimize_url(&self, url: &str) -> String {
-        if !self.cdn_enabled {
+        // Never proxy local file:// URLs or explicitly configured private/custom sources through public CDNs.
+        if !self.cdn_enabled
+            || url.len() >= 7 && url[..7].eq_ignore_ascii_case("file://")
+            || is_custom_source_origin(url, &self.source_auth_rules)
+        {
             return url.to_string();
         }
 
@@ -188,10 +249,8 @@ impl RealHttpClient {
                 .header("X-GitHub-Api-Version", "2022-11-28");
         }
 
-        // Add GitHub token for GitHub API requests
-        if (url.contains("api.github.com") || url.contains("github.com"))
-            && let Some(token) = get_github_token()
-        {
+        // Attach origin-scoped bearer token (configured custom source token_env / VX_SOURCE_TOKEN, or GitHub token)
+        if let Some(token) = resolve_bearer_token_for_url(url, &self.source_auth_rules) {
             request = request.header("Authorization", format!("Bearer {}", token));
         }
 
@@ -393,34 +452,6 @@ impl Default for RealHttpClient {
     }
 }
 
-/// Get GitHub token from environment variables or stored config
-/// Checks in order: GITHUB_TOKEN, GH_TOKEN, ~/.vx/config/github_token
-fn get_github_token() -> Option<String> {
-    // First check environment variables (highest priority)
-    if let Some(token) = std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()) {
-        return Some(token);
-    }
-
-    if let Some(token) = std::env::var("GH_TOKEN").ok().filter(|t| !t.is_empty()) {
-        return Some(token);
-    }
-
-    // Then check stored token file
-    if let Ok(paths) = vx_paths::VxPaths::new() {
-        let token_file = paths.config_dir.join("github_token");
-        if token_file.exists()
-            && let Ok(token) = std::fs::read_to_string(&token_file)
-        {
-            let token = token.trim();
-            if !token.is_empty() {
-                return Some(token.to_string());
-            }
-        }
-    }
-
-    None
-}
-
 /// HTTP error that can be retried
 #[derive(Debug)]
 struct HttpError {
@@ -466,18 +497,35 @@ impl HttpError {
 #[async_trait]
 impl HttpClient for RealHttpClient {
     async fn get(&self, url: &str) -> Result<String> {
-        let url = url.to_string();
-        let client = self.client.clone();
+        if let Some(local_path) = file_url_to_path(url)? {
+            match tokio::fs::read(&local_path).await {
+                Ok(bytes) => {
+                    self.store_metadata_in_cache(url, &bytes);
+                    return String::from_utf8(bytes).map_err(|e| {
+                        anyhow::anyhow!(
+                            "Local resource at {} is not valid UTF-8: {e}",
+                            local_path.display()
+                        )
+                    });
+                }
+                Err(err) => {
+                    if let Some(cached) = self.read_cached_metadata(url)
+                        && let Ok(text) = String::from_utf8(cached)
+                    {
+                        return Ok(text);
+                    }
+                    return Err(anyhow::anyhow!(
+                        "Failed to read local resource {}: {err}",
+                        local_path.display()
+                    ));
+                }
+            }
+        }
+
+        let url_owned = url.to_string();
 
         let result = (|| async {
-            let mut request = client.get(&url);
-
-            // Add GitHub token for GitHub API requests
-            if (url.contains("api.github.com") || url.contains("github.com"))
-                && let Some(token) = get_github_token()
-            {
-                request = request.header("Authorization", format!("Bearer {}", token));
-            }
+            let request = self.authorized_get(&url_owned);
 
             let response = request.send().await.map_err(|e| {
                 if e.is_timeout() || e.is_connect() {
@@ -487,39 +535,127 @@ impl HttpClient for RealHttpClient {
                 }
             })?;
 
+            let status = response.status();
+            if !status.is_success() {
+                let msg = match status.as_u16() {
+                    401 | 403 => format!(
+                        "Access denied (HTTP {}) for {}; ensure your credential token is set",
+                        status.as_u16(),
+                        url_owned
+                    ),
+                    404 => format!("Resource not found (HTTP 404): {}", url_owned),
+                    _ => format!("HTTP {} for {}", status, url_owned),
+                };
+                return if HttpError::is_retryable_status(status) {
+                    Err(HttpError::retryable(msg))
+                } else {
+                    Err(HttpError::non_retryable(msg))
+                };
+            }
+
             let text = response
                 .text()
                 .await
                 .map_err(|e| HttpError::non_retryable(format!("Failed to read response: {}", e)))?;
 
+            self.store_metadata_in_cache(&url_owned, text.as_bytes());
             Ok::<_, HttpError>(text)
         })
         .retry(Self::build_retry_strategy())
         .notify(|err: &HttpError, dur: Duration| {
-            tracing::debug!(error = %err, retry_in = ?dur, url = %url, "Retrying HTTP request");
+            tracing::debug!(error = %err, retry_in = ?dur, url = %url_owned, "Retrying HTTP request");
         })
         .when(|e: &HttpError| e.is_retryable)
         .await;
 
-        result.map_err(|e| anyhow::anyhow!("{}", e))
+        match result {
+            Ok(text) => Ok(text),
+            Err(err) if err.is_retryable => {
+                if let Some(cached) = self.read_cached_metadata(&url_owned)
+                    && let Ok(text) = String::from_utf8(cached)
+                {
+                    return Ok(text);
+                }
+                Err(anyhow::anyhow!("{}", err))
+            }
+            Err(err) => Err(anyhow::anyhow!("{}", err)),
+        }
     }
 
     async fn get_json_value(&self, url: &str) -> Result<serde_json::Value> {
-        let url = url.to_string();
+        if let Some(local_path) = file_url_to_path(url)? {
+            match tokio::fs::read(&local_path).await {
+                Ok(bytes) => {
+                    let parsed: serde_json::Value =
+                        serde_json::from_slice(&bytes).map_err(|e| {
+                            anyhow::anyhow!(
+                                "Failed to parse JSON from {}: {e}",
+                                local_path.display()
+                            )
+                        })?;
+                    self.store_metadata_in_cache(url, &bytes);
+                    return Ok(parsed);
+                }
+                Err(err) => {
+                    if let Some(cached) = self.read_cached_metadata(url)
+                        && let Ok(parsed) = serde_json::from_slice(&cached)
+                    {
+                        return Ok(parsed);
+                    }
+                    return Err(anyhow::anyhow!(
+                        "Failed to read local JSON {}: {err}",
+                        local_path.display()
+                    ));
+                }
+            }
+        }
+
+        let url_owned = url.to_string();
         let client = self.client.clone();
 
-        let result = (|| async { self.fetch_json_once(&client, &url).await })
+        let result = (|| async { self.fetch_json_once(&client, &url_owned).await })
             .retry(Self::build_retry_strategy())
             .notify(|err: &HttpError, dur: Duration| {
-                tracing::debug!(error = %err, retry_in = ?dur, url = %url, "Retrying JSON request");
+                tracing::debug!(error = %err, retry_in = ?dur, url = %url_owned, "Retrying JSON request");
             })
             .when(|e: &HttpError| e.is_retryable)
             .await;
 
-        result.map_err(|e| anyhow::anyhow!("{}", e))
+        match result {
+            Ok(val) => {
+                if Self::is_cacheable_rez_metadata(&url_owned)
+                    && let Ok(bytes) = serde_json::to_vec(&val)
+                {
+                    self.store_metadata_in_cache(&url_owned, &bytes);
+                }
+                Ok(val)
+            }
+            Err(err) if err.is_retryable => {
+                if let Some(cached) = self.read_cached_metadata(&url_owned)
+                    && let Ok(parsed) = serde_json::from_slice(&cached)
+                {
+                    return Ok(parsed);
+                }
+                Err(anyhow::anyhow!("{}", err))
+            }
+            Err(err) => Err(anyhow::anyhow!("{}", err)),
+        }
     }
 
     async fn download(&self, url: &str, dest: &Path) -> Result<()> {
+        if let Some(local_path) = file_url_to_path(url)? {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            tokio::fs::copy(&local_path, dest).await.map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to copy local artifact {}: {e}",
+                    local_path.display()
+                )
+            })?;
+            return Ok(());
+        }
+
         use futures_util::StreamExt;
         use indicatif::{ProgressBar, ProgressStyle};
         use tokio::io::AsyncWriteExt;
@@ -536,7 +672,7 @@ impl HttpClient for RealHttpClient {
             );
         }
 
-        let response = self.client.get(&download_url).send().await;
+        let response = self.authorized_get(&download_url).send().await;
 
         // If CDN URL failed, fallback to original URL
         let (response, actual_using_cdn) = match response {
@@ -548,7 +684,7 @@ impl HttpClient for RealHttpClient {
                     original_url = url,
                     "CDN download failed, falling back to original URL"
                 );
-                let fallback_resp = self.client.get(url).send().await?;
+                let fallback_resp = self.authorized_get(url).send().await?;
                 if !fallback_resp.status().is_success() {
                     return Err(anyhow::anyhow!(
                         "Download failed: HTTP {} for {}",
@@ -572,7 +708,7 @@ impl HttpClient for RealHttpClient {
                     original_url = url,
                     "CDN download error, falling back to original URL"
                 );
-                let fallback_resp = self.client.get(url).send().await?;
+                let fallback_resp = self.authorized_get(url).send().await?;
                 if !fallback_resp.status().is_success() {
                     return Err(anyhow::anyhow!(
                         "Download failed: HTTP {} for {}",
@@ -643,6 +779,20 @@ impl HttpClient for RealHttpClient {
         dest: &Path,
         on_progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<()> {
+        if let Some(local_path) = file_url_to_path(url)? {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let bytes = tokio::fs::copy(&local_path, dest).await.map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to copy local artifact {}: {e}",
+                    local_path.display()
+                )
+            })?;
+            on_progress(bytes, bytes);
+            return Ok(());
+        }
+
         use tokio::io::AsyncWriteExt;
 
         // Optimize URL with CDN if enabled
@@ -656,7 +806,7 @@ impl HttpClient for RealHttpClient {
         }
         let using_cdn = download_url != url;
 
-        let response = self.client.get(&download_url).send().await;
+        let response = self.authorized_get(&download_url).send().await;
 
         // If CDN URL failed, fallback to original URL
         let response = match response {
@@ -667,7 +817,7 @@ impl HttpClient for RealHttpClient {
                     status = %resp.status(),
                     "CDN download failed, falling back to original URL"
                 );
-                let fallback_resp = self.client.get(url).send().await?;
+                let fallback_resp = self.authorized_get(url).send().await?;
                 if !fallback_resp.status().is_success() {
                     return Err(anyhow::anyhow!(
                         "Download failed: HTTP {} for {}",
@@ -690,7 +840,7 @@ impl HttpClient for RealHttpClient {
                     error = %e,
                     "CDN download error, falling back to original URL"
                 );
-                let fallback_resp = self.client.get(url).send().await?;
+                let fallback_resp = self.authorized_get(url).send().await?;
                 if !fallback_resp.status().is_success() {
                     return Err(anyhow::anyhow!(
                         "Download failed: HTTP {} for {}",

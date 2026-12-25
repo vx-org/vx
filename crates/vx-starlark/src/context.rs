@@ -362,6 +362,9 @@ pub struct ProviderContext {
     /// Exposed to Starlark as `ctx.runtime_name` so that providers can dispatch
     /// on the specific runtime being queried (e.g. fetch different GitHub repos).
     pub runtime_name: Option<String>,
+
+    /// Optional explicit Rez bundle artifact source configured for this provider.
+    pub rez_source: Option<vx_runtime::RezSourceInfo>,
 }
 
 impl ProviderContext {
@@ -377,7 +380,23 @@ impl ProviderContext {
             description: String::new(),
             version_date: None,
             runtime_name: None,
+            rez_source: None,
         }
+    }
+
+    /// Attach an explicit Rez bundle artifact source to this provider context.
+    pub fn with_rez_source(mut self, source: vx_runtime::RezSourceInfo) -> Self {
+        self.paths.provider_name = source.store_name.clone();
+        self.rez_source = Some(source);
+        self
+    }
+
+    /// Attach an optional Rez bundle artifact source to this provider context.
+    pub fn with_rez_source_opt(mut self, source: Option<vx_runtime::RezSourceInfo>) -> Self {
+        if let Some(source) = source {
+            self = self.with_rez_source(source);
+        }
+        self
     }
 
     /// Set provider description
