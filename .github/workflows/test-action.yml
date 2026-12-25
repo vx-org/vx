@@ -253,16 +253,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            artifact: vx-linux
-            binary: target/release/vx
-          - os: windows-latest
-            artifact: vx-windows
-            binary: target/release/vx.exe
-          - os: macos-latest
-            artifact: vx-macos
-            binary: target/release/vx
+        include: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '[{"os":"ubuntu-latest","artifact":"vx-linux","binary":"target/release/vx"},{"os":"windows-latest","artifact":"vx-windows","binary":"target/release/vx.exe"},{"os":"macos-15","artifact":"vx-macos","binary":"target/release/vx"}]' || '[{"os":"ubuntu-latest","artifact":"vx-linux","binary":"target/release/vx"},{"os":"windows-latest","artifact":"vx-windows","binary":"target/release/vx.exe"}]') }}
 
     steps:
       - uses: actions/checkout@v7
