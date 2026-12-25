@@ -48,7 +48,7 @@ class InstallerExtendedFormatsWorkflowTests(unittest.TestCase):
         job = job_body(INSTALLER_JOB)
         all_platforms, default_pr_platforms = platform_matrix(job)
         self.assertEqual([entry["os"] for entry in all_platforms],
-                         ["ubuntu-latest", "windows-latest", "macos-latest"])
+                         ["ubuntu-latest", "windows-latest", "macos-15-intel"])
         self.assertEqual([entry["os"] for entry in default_pr_platforms],
                          ["ubuntu-latest", "windows-latest"])
         self.assertIn("runs-on: ${{ matrix.platform.os }}", job)
@@ -59,10 +59,10 @@ class InstallerExtendedFormatsWorkflowTests(unittest.TestCase):
 
     def test_macos_lanes_are_gated_by_pr_label(self) -> None:
         for name, expected_os in (
-            ("build-vx", ["ubuntu-latest", "windows-latest", "macos-latest", "macos-latest"]),
-            ("test-targeted", ["ubuntu-latest", "windows-latest", "macos-latest"]),
-            ("test-full", ["ubuntu-latest", "windows-latest", "macos-latest"]),
-            (INSTALLER_JOB, ["ubuntu-latest", "windows-latest", "macos-latest"]),
+            ("build-vx", ["ubuntu-latest", "windows-latest", "macos-15-intel", "macos-15"]),
+            ("test-targeted", ["ubuntu-latest", "windows-latest", "macos-15-intel"]),
+            ("test-full", ["ubuntu-latest", "windows-latest", "macos-15-intel"]),
+            (INSTALLER_JOB, ["ubuntu-latest", "windows-latest", "macos-15-intel"]),
         ):
             with self.subTest(job=name):
                 all_platforms, default_pr_platforms = platform_matrix(job_body(name))
@@ -71,7 +71,7 @@ class InstallerExtendedFormatsWorkflowTests(unittest.TestCase):
                                  ["ubuntu-latest", "windows-latest"])
                 self.assertEqual(
                     default_pr_platforms,
-                    [entry for entry in all_platforms if entry["os"] != "macos-latest"],
+                    [entry for entry in all_platforms if not entry["os"].startswith("macos-")],
                 )
 
         # Preserve numeric timeouts: GitHub Actions compares `timeout-minutes`
@@ -119,11 +119,11 @@ class InstallerExtendedFormatsWorkflowTests(unittest.TestCase):
         self.assertIn("timeout-minutes: 45", coverage)
         self.assertIn("cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info",
                       (ROOT / "justfile").read_text(encoding="utf-8"))
-        self.assertIn('check_optional_job "coverage" "${{ needs.coverage.result }}"',
+        self.assertIn('check_job "coverage" "${{ needs.coverage.result }}"',
                       job_body("ci-success"))
 
-    def run_success_gate(self, selected: bool, result: str,
-                         coverage: str = "skipped") -> subprocess.CompletedProcess:
+    def run_success_gate(self, selected: bool, result: str, coverage: str = "skipped",
+                         overrides: dict | None = None) -> subprocess.CompletedProcess:
         # Execute the workflow's actual shell gate, substituting Actions values.
         # This tests orchestration only; extraction itself runs natively in CI.
         script = textwrap.dedent(job_body("ci-success").split("        run: |\n", 1)[1])
@@ -131,6 +131,7 @@ class InstallerExtendedFormatsWorkflowTests(unittest.TestCase):
             "needs.detect-changes.outputs.should_test": str(selected).lower(),
             f"needs.{INSTALLER_JOB}.result": result,
             "needs.coverage.result": coverage,
+            **(overrides or {}),
         }
         script = re.sub(r"\$\{\{\s*(.*?)\s*\}\}",
                         lambda match: values.get(match.group(1), "success"), script)
@@ -156,6 +157,23 @@ class InstallerExtendedFormatsWorkflowTests(unittest.TestCase):
             with self.subTest(result=result):
                 self.assertNotEqual(self.run_success_gate(True, result).returncode, 0)
         self.assertEqual(self.run_success_gate(True, "success").returncode, 0)
+
+    def test_docs_gate_requires_detection_and_the_selected_site_check(self) -> None:
+        for detection, site, result, expected in (
+            ("success", "false", "skipped", True),
+            ("success", "true", "success", True),
+            ("success", "true", "skipped", False),
+            ("success", "true", "failure", False),
+            ("failure", "false", "skipped", False),
+            ("cancelled", "false", "skipped", False),
+        ):
+            with self.subTest(detection=detection, site=site, result=result):
+                gate = self.run_success_gate(False, "skipped", overrides={
+                    "needs.detect-changes.result": detection,
+                    "needs.detect-changes.outputs.site": site,
+                    "needs.docs-build.result": result,
+                })
+                self.assertEqual(gate.returncode == 0, expected, gate.stderr)
 
     def test_unselected_installer_regressions_may_skip_but_not_fail(self) -> None:
         self.assertEqual(self.run_success_gate(False, "skipped").returncode, 0)

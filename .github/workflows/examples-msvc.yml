@@ -17,6 +17,10 @@ on:
     paths:
       - "examples/msvc/**"
       - "crates/vx-providers/msvc/**"
+      - "crates/vx-msbuild-bridge/**"
+      - "!examples/msvc/**/*.md"
+      - "!crates/**/README*.md"
+      - "!crates/**/CHANGELOG*.md"
       - ".github/workflows/examples-msvc.yml"
       - "scripts/ensure-msvc-spectre.ps1"
       - "scripts/tests/msvc-spectre.Tests.ps1"
@@ -25,6 +29,10 @@ on:
     paths:
       - "examples/msvc/**"
       - "crates/vx-providers/msvc/**"
+      - "crates/vx-msbuild-bridge/**"
+      - "!examples/msvc/**/*.md"
+      - "!crates/**/README*.md"
+      - "!crates/**/CHANGELOG*.md"
       - ".github/workflows/examples-msvc.yml"
       - "scripts/ensure-msvc-spectre.ps1"
       - "scripts/tests/msvc-spectre.Tests.ps1"
@@ -109,55 +117,10 @@ jobs:
           }
           echo "used_release_binary=false" >> $env:GITHUB_OUTPUT
 
-      - name: Install Rust
+      - uses: ./.github/actions/setup-rust-sccache
         if: steps.download-release.outputs.used_release_binary != 'true'
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install sccache
-        if: steps.download-release.outputs.used_release_binary != 'true'
-        uses: taiki-e/install-action@v2
         with:
-          tool: sccache
-
-      - name: Setup sccache path (Windows)
-        if: steps.download-release.outputs.used_release_binary != 'true'
-        shell: pwsh
-        run: |
-          $sccachePath = (Get-Command sccache -ErrorAction SilentlyContinue).Source
-          if ($sccachePath) {
-            $sccacheDir = Split-Path $sccachePath
-            echo "$sccacheDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          } else {
-            Write-Warning "sccache not found, disabling RUSTC_WRAPPER"
-            echo "RUSTC_WRAPPER=" >> $env:GITHUB_ENV
-          }
-
-      - name: Cache sccache
-        if: steps.download-release.outputs.used_release_binary != 'true'
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.cache/sccache
-          key: sccache-msvc-examples-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            sccache-msvc-examples-
-
-      - name: Start sccache server
-        if: steps.download-release.outputs.used_release_binary != 'true'
-        run: sccache --start-server || true
-
-      - name: Cache Cargo
-        if: steps.download-release.outputs.used_release_binary != 'true'
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: windows-cargo-msvc-examples-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            windows-cargo-msvc-examples-
+          shared-key: msvc-examples
 
       - name: Build VX with timings
         if: steps.download-release.outputs.used_release_binary != 'true'
@@ -176,7 +139,7 @@ jobs:
           retention-days: 1
 
       - name: Upload cargo build timings
-        if: always() && steps.download-release.outputs.used_release_binary != 'true'
+        if: failure() && steps.download-release.outputs.used_release_binary != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: cargo-build-timings-windows
@@ -279,7 +242,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload build logs
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: msvc-example-logs

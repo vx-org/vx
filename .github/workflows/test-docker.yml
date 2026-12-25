@@ -14,6 +14,7 @@ on:
       - "Dockerfile"
       - ".github/workflows/test-docker.yml"
       - "crates/**"
+      - "src/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "vx.toml"
@@ -26,8 +27,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+
+env:
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
 
 jobs:
   # ============================================================================
@@ -41,205 +45,18 @@ jobs:
       github.event_name != 'push' ||
       !startsWith(github.event.head_commit.message, 'chore: release')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
-      should_run: ${{ steps.filter.outputs.should_run }}
-      changed_file_count: ${{ steps.filter.outputs.changed_file_count }}
-      base: ${{ steps.filter.outputs.base }}
+      should_run: ${{ steps.filter.outputs.docker }}
     steps:
-      # fetch-depth: 0 is required: change detection diffs against the PR base
-      # SHA, which a default shallow clone does not contain.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-
-      - name: Detect file changes
+          filter: blob:none
+          persist-credentials: false
+      - name: Plan checks
         id: filter
-        shell: bash
-        # Event values are passed through env (not interpolated into the script) so a
-        # crafted branch or ref name cannot inject shell commands.
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
-          PUSH_BEFORE: ${{ github.event.before }}
-          # Used by the compare-API cross-check below. Only read access to the
-          # repository is needed, which the workflow's `contents` permission grants.
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # ---------------------------------------------------------------------------
-          # Resolve the base commit for the diff.
-          #
-          # pull_request: `base.sha` is the base branch TIP at event time; once the base
-          #   branch moves ahead of the branch point, diffing against it reports the
-          #   branch as reverting base-only commits and over-includes unrelated files.
-          # push: `before` is the pre-push tip, which is the correct base. It is the
-          #   zero SHA for a newly created branch and is empty for non-push events.
-          # workflow_dispatch: no base is available in the payload, so fall back to
-          #   HEAD~1. This is the same resolution order as .github/workflows/ci.yml.
-          # ---------------------------------------------------------------------------
-          case "$EVENT_NAME" in
-            pull_request) BASE="$PR_BASE_SHA" ;;
-            push)         BASE="$PUSH_BEFORE" ;;
-            *)            BASE="" ;;
-          esac
-
-          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ]; then
-            BASE="HEAD~1"
-          fi
-
-          # Fail loudly instead of silently reporting "nothing changed". Swallowing the
-          # diff error is what made every downstream job skip: an unresolvable BASE
-          # produced an empty file list, so the pattern below matched false and the
-          # Docker Success gate reported green with no work done.
-          if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            echo "::error::Cannot resolve base commit '${BASE}'. The checkout is too shallow to diff against it." >&2
-            exit 1
-          fi
-
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            # `base.sha` is on the base branch, so the merge-base with HEAD is the real
-            # branch point. Only needed when the two are not the same commit.
-            MERGE_BASE=$(git merge-base "$BASE" HEAD) || {
-              echo "::error::Cannot compute merge-base between '${BASE}' and HEAD." >&2
-              exit 1
-            }
-            if [ -n "$MERGE_BASE" ] && [ "$MERGE_BASE" != "$BASE" ]; then
-              echo "Base '${BASE}' is ahead of the branch point; using merge-base '${MERGE_BASE}'."
-              BASE="$MERGE_BASE"
-            fi
-          fi
-
-          # No `2>/dev/null || echo ""` here: the shell runs with -e, so a failing diff
-          # aborts this job instead of yielding an empty changeset.
-          CHANGED=$(git diff --name-only "$BASE" HEAD)
-          CHANGED_COUNT=$(printf '%s' "$CHANGED" | grep -c . || true)
-
-          # ---------------------------------------------------------------------------
-          # Cross-check #1: the event payload.
-          #
-          # An empty changeset makes the pattern below match false, which skips every
-          # job and lets docker-success report green with no work done. That is only
-          # correct when there really is nothing to diff. The payload tells us how many
-          # files the event itself reports as changed, so "payload says N > 0, we
-          # detected 0" means detection is broken — fail instead of going green.
-          #
-          # This check only bites on `pull_request`: push payloads can report 0 files for
-          # a push that really changed files, and `workflow_dispatch` carries no file list
-          # at all. Those events are covered by cross-check #2 below.
-          # ---------------------------------------------------------------------------
-          EXPECTED="$PR_CHANGED_FILES"
-          if [ "$EVENT_NAME" = "push" ]; then
-            # Sum the file lists the push payload carries for its commits. The payload
-            # may omit older commits on very large pushes, so this is a lower bound:
-            # any file it does list really is part of the push.
-            EXPECTED=$(jq -r '[.commits[]? | ((.added // []) + (.modified // []) + (.removed // []))] | add // [] | length' "$GITHUB_EVENT_PATH" 2>/dev/null || echo "")
-          fi
-
-          # ---------------------------------------------------------------------------
-          # Cross-check #2: sources that do not come from the event payload.
-          #
-          # Without this, every event other than `pull_request` had no working
-          # empty-changeset guard at all: the payload check above no-ops on push (its
-          # file lists can report 0 files for a push that really changed files) and on
-          # workflow_dispatch (no file list at all), so a base that resolves to
-          # "nothing to diff" could still skip every job and let the run go green with
-          # nothing tested.
-          #
-          # Two independent sources, both reported in the log so the verdict is never
-          # left at "unknown":
-          #   1. `GET /repos/{owner}/{repo}/compare/{base}...{head}` — computed
-          #      server-side, shares nothing with the local diff or the payload. Only the
-          #      zero / non-zero signal is used, so neither the API's 300-file cap nor its
-          #      three-dot (merge-base) form can affect the verdict.
-          #   2. The commit range `BASE..HEAD`. If it holds commits, an empty file diff
-          #      means the diff did not run, not that nothing changed.
-          #
-          # The payload check is deliberately left as the only guard for `pull_request`,
-          # where it is already effective.
-          # ---------------------------------------------------------------------------
-          CROSS_EVENT="skipped"
-          CROSS_FILES=""
-          CROSS_COMMITS=""
-          if [ "$EVENT_NAME" != "pull_request" ]; then
-            CROSS_EVENT="run"
-            HEAD_SHA=$(git rev-parse HEAD)
-            # Resolve BASE to a concrete SHA before handing it to the API. `HEAD~1`, the
-            # fallback used when the payload carries no base, is meaningful to git but
-            # the compare endpoint would resolve it against the default branch and
-            # silently report a different range than the one diffed locally.
-            BASE_SHA=$(git rev-parse "${BASE}^{commit}")
-
-            # Only trust the API answer when it is a usable number; an empty or
-            # non-numeric value means the call did not produce a file count.
-            API_FILES=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${BASE_SHA}...${HEAD_SHA}" \
-              --jq '(.files // []) | length' 2>/dev/null || echo "")
-            if [ -n "$API_FILES" ] && [ "$API_FILES" -ge 0 ] 2>/dev/null; then
-              CROSS_FILES="$API_FILES"
-            fi
-
-            CROSS_COMMITS=$(git rev-list --count "${BASE_SHA}..${HEAD_SHA}" 2>/dev/null || echo "")
-
-            if [ "$CHANGED_COUNT" -eq 0 ] && [ -n "$CROSS_FILES" ] && [ "$CROSS_FILES" -gt 0 ] 2>/dev/null; then
-              echo "::error::Change detection found 0 files against '${BASE}', but GitHub compare '${BASE_SHA}...${HEAD_SHA}' reports ${CROSS_FILES} changed file(s). Refusing to report an empty changeset and skip every job." >&2
-              exit 1
-            fi
-
-            if [ "$CHANGED_COUNT" -eq 0 ] && [ -n "$CROSS_COMMITS" ] && [ "$CROSS_COMMITS" -gt 0 ] 2>/dev/null; then
-              echo "::error::Change detection found 0 files against '${BASE}', but '${BASE_SHA}..${HEAD_SHA}' holds ${CROSS_COMMITS} commit(s). Refusing to report an empty changeset and skip every job." >&2
-              exit 1
-            fi
-          fi
-
-          # Written to the log and to the job summary so the resolved base and the
-          # changed-file list stay verifiable from `gh run view --log`.
-          {
-            echo "### Change detection"
-            echo ""
-            echo "- event: \`${EVENT_NAME}\`"
-            echo "- base: \`${BASE}\`"
-            echo "- changed files: **${CHANGED_COUNT}**"
-            echo "- payload reported: \`${EXPECTED:-unknown}\`"
-            if [ "$CROSS_EVENT" = "run" ]; then
-              echo "- independent cross-check: compare API \`${CROSS_FILES:-unavailable}\` file(s), commit range \`${CROSS_COMMITS:-unavailable}\` commit(s)"
-            else
-              echo "- independent cross-check: n/a (\`pull_request\` is covered by the payload cross-check)"
-            fi
-            echo ""
-            echo '```'
-            echo "$CHANGED"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-          echo "event=$EVENT_NAME"
-          echo "base=$BASE"
-          echo "changed_file_count=$CHANGED_COUNT"
-          echo "payload_changed_files=${EXPECTED:-unknown}"
-          echo "cross_check_event=${CROSS_EVENT}"
-          echo "cross_check_files=${CROSS_FILES:-unavailable}"
-          echo "cross_check_commits=${CROSS_COMMITS:-unavailable}"
-          echo "changed_files:"
-          echo "$CHANGED"
-
-          echo "base=$BASE" >> $GITHUB_OUTPUT
-          echo "changed_file_count=$CHANGED_COUNT" >> $GITHUB_OUTPUT
-
-          if [ -n "$EXPECTED" ] && [ "$EXPECTED" != "null" ] && [ "$EXPECTED" -gt 0 ] 2>/dev/null; then
-            if [ "$CHANGED_COUNT" -eq 0 ]; then
-              echo "::error::Change detection found 0 files against '${BASE}', but the ${EVENT_NAME} payload reports ${EXPECTED} changed file(s). Refusing to report an empty changeset and skip every job." >&2
-              exit 1
-            fi
-          fi
-
-          if [ "$CHANGED_COUNT" -eq 0 ]; then
-            echo "::warning::No files detected as changed against '${BASE}'. Every downstream job will be skipped; this is only correct if the event really carries no file changes."
-          fi
-
-          # Runtime pins affect vx hadolint even when no Dockerfile changes.
-          if echo "$CHANGED" | grep -qE '^(pkg/docker/|Dockerfile|\.github/workflows/test-docker\.yml|crates/|Cargo\.(toml|lock)|vx\.(toml|lock)$)'; then
-            echo "should_run=true" >> $GITHUB_OUTPUT
-          else
-            echo "should_run=false" >> $GITHUB_OUTPUT
-          fi
+        run: python3 scripts/ci_plan.py
 
   test-dockerfile-syntax:
     name: Validate Dockerfile syntax
@@ -286,35 +103,9 @@ jobs:
       SCCACHE_DIR: ${{ github.workspace }}/.cache/sccache
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install sccache
-        uses: taiki-e/install-action@v2
+      - uses: ./.github/actions/setup-rust-sccache
         with:
-          tool: sccache
-
-      - name: Cache sccache
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.cache/sccache
-          key: sccache-docker-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            sccache-docker-${{ runner.os }}-
-
-      - name: Start sccache server
-        run: sccache --start-server || true
-
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-docker-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-docker-
+          shared-key: build
 
       - name: Build vx
         run: cargo build --release
@@ -488,7 +279,8 @@ jobs:
       - test-build-base-image
       - test-build-tools-image
       - test-tools-image-in-workflow
-    if: always()
+    # Keep the check visible without starting a runner for a known no-op.
+    if: always() && needs.check-changes.result != 'skipped' && needs.check-changes.outputs.should_run != 'false'
 
     steps:
       - name: Check Docker workflow results
@@ -517,17 +309,15 @@ jobs:
           # output, and reading that as "nothing changed" is exactly what made this
           # gate report green with every test job skipped.
           check_job "check-changes" "${{ needs.check-changes.result }}"
+          if [[ "${{ needs.check-changes.outputs.should_run }}" != "true" ]]; then
+            echo "Missing CI plan" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
           if [[ $failed -eq 1 ]]; then
             echo "" >> "$GITHUB_STEP_SUMMARY"
             echo "❌**Docker workflow failed**" >> "$GITHUB_STEP_SUMMARY"
             exit 1
-          fi
-
-          # If no relevant files changed, all jobs are skipped — that's a pass
-          if [[ "${{ needs.check-changes.outputs.should_run }}" != "true" && "${{ github.event_name }}" != "workflow_dispatch" ]]; then
-            echo "No relevant files changed — skipping Docker tests" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
           fi
 
           check_job "build" "${{ needs.build.result }}"

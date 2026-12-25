@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import sys
 import textwrap
 import unittest
 
@@ -32,18 +33,8 @@ def job_body(workflow: str, name: str) -> str:
     return match.group(1)
 
 
-def filter_pattern(name: str) -> str:
-    """Return the grep -E pattern assigned to a detect-changes output."""
-    match = re.search(rf'echo "{name}=\$\(check_pattern \'([^\']+)\'\)"', CI)
-    if match is None:
-        raise AssertionError(f"Missing detect-changes filter: {name}")
-    return match.group(1)
-
-
-def check_pattern(pattern: str, changed: str) -> bool:
-    return subprocess.run(
-        ["grep", "-qE", pattern], input=changed, text=True, check=False,
-    ).returncode == 0
+sys.path.insert(0, str(ROOT / "scripts"))
+import ci_plan  # noqa: E402
 
 
 class SecurityAuditWorkflowTests(unittest.TestCase):
@@ -104,7 +95,6 @@ class SecurityAuditWorkflowTests(unittest.TestCase):
         # A change to any audit input must select the security-audit job, even
         # when no Rust crate changed and should_build is false. Otherwise the
         # aggregate CI Success reports green while the audit never ran.
-        audit_pattern = filter_pattern("audit")
         condition = re.search(
             r"(?m)^\s*if:\s*(.*)$", job_body(CI, "security-audit")
         )
@@ -125,14 +115,14 @@ class SecurityAuditWorkflowTests(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.assertTrue(
-                    check_pattern(audit_pattern, path),
+                    ci_plan.plan({path})["audit"],
                     f"{path} must be detected as an audit input",
                 )
 
         # Unrelated changes must not trigger the gate on the audit flag.
         for path in ("docs/index.md", "crates/vx-cli/src/main.rs"):
             with self.subTest(path=path):
-                self.assertFalse(check_pattern(audit_pattern, path))
+                self.assertFalse(ci_plan.plan({path})["audit"])
 
     def test_detect_changes_exposes_audit_output(self) -> None:
         self.assertIn("      audit: ${{ steps.filter.outputs.audit }}\n", CI)
@@ -141,10 +131,10 @@ class SecurityAuditWorkflowTests(unittest.TestCase):
     def test_change_detection_disables_rename_detection(self) -> None:
         # With rename detection on, moving .cargo/audit.toml reports only the new
         # path, so the deleted old path never matches the audit filter.
-        self.assertRegex(CI, r'git diff --name-only --no-renames "\$BASE" HEAD')
+        self.assertIn("python3 scripts/ci_plan.py", job_body(CI, "detect-changes"))
+        self.assertIn('"--no-renames"', (ROOT / "scripts/ci_plan.py").read_text(encoding="utf-8"))
 
     def test_rename_of_audit_input_is_detected(self) -> None:
-        audit_pattern = filter_pattern("audit")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             subprocess.run(["git", "init", "-q"], cwd=root, check=True, capture_output=True)
@@ -166,10 +156,10 @@ class SecurityAuditWorkflowTests(unittest.TestCase):
 
             # Default behaviour reports only the destination -> audit would be
             # skipped. This is the false-green the workflow must not reproduce.
-            self.assertFalse(check_pattern(audit_pattern, diff()))
+            self.assertFalse(ci_plan.plan(set(diff().splitlines()))["audit"])
             # The workflow disables rename detection, exposing the deleted path.
             self.assertIn(".cargo/audit.toml", diff("--no-renames"))
-            self.assertTrue(check_pattern(audit_pattern, diff("--no-renames")))
+            self.assertTrue(ci_plan.plan(set(diff("--no-renames").splitlines()))["audit"])
 
     def test_failed_or_cancelled_audit_fails_ci_success(self) -> None:
         gate = job_body(CI, "ci-success")

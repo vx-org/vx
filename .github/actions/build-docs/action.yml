@@ -1,0 +1,17 @@
+name: Build documentation
+description: Validate the VitePress site with the committed dependency lock
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: "22"
+        package-manager-cache: false
+    - name: Install documentation dependencies
+      working-directory: docs
+      shell: bash
+      run: npm ci --no-audit --no-fund
+    - name: Build documentation
+      working-directory: docs
+      shell: bash
+      run: npm run build

@@ -15,14 +15,35 @@ permissions:
   contents: read
   security-events: write
 
+concurrency:
+  group: codeql-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  check-changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.filter.outputs.codeql }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Plan checks
+        id: filter
+        run: python3 scripts/ci_plan.py
+
   analyze:
+    needs: check-changes
+    timeout-minutes: 45
     name: Analyze (CodeQL via vx)
     # Skip CodeQL for release commits (e.g., "chore: release v0.7.6") since
     # they only bump version numbers and update changelogs.
     if: >-
-      github.event_name != 'push' ||
-      !startsWith(github.event.head_commit.message, 'chore: release')
+      needs.check-changes.outputs.should_run == 'true' &&
+      (github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore: release'))
     runs-on: ubuntu-latest
     env:
       RUSTC_WRAPPER: sccache
@@ -30,39 +51,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Setup vx
-        uses: ./
+      - uses: ./.github/actions/setup-rust-sccache
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          cache: "false"
-
-      - name: Cache vx tools
-        uses: actions/cache@v6
-        with:
-          path: ~/.vx
-          key: ${{ runner.os }}-vx-codeql-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-vx-codeql-
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install sccache
-        uses: taiki-e/install-action@v2
-        with:
-          tool: sccache
-
-      - name: Cache sccache
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.cache/sccache
-          key: sccache-codeql-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            sccache-codeql-${{ runner.os }}-
-            sccache-codeql-
-
-      - name: Start sccache server
-        run: sccache --start-server || true
+          shared-key: build
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
