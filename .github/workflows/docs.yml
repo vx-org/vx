@@ -10,6 +10,7 @@ on:
     paths:
       - "docs/**"
       - ".github/workflows/docs.yml"
+      - ".github/actions/build-docs/**"
   workflow_dispatch:
 
 permissions:
@@ -23,40 +24,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Build documentation using vx
   build:
-    name: Build Documentation (via vx)
+    name: Build Documentation
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup vx
-        uses: ./
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          cache: "false"
-
-      - name: Cache vx tools
-        uses: actions/cache@v6
-        with:
-          path: ~/.vx
-          key: ${{ runner.os }}-vx-docs-${{ hashFiles('docs/package-lock.json') }}
-          restore-keys: |
-            ${{ runner.os }}-vx-docs-
-
-      # vx automatically installs Node.js when running npm commands
-      # No need for explicit "vx install node" step
-
-      - name: Install dependencies
-        run: |
-          # Ensure system paths are available for npm postinstall scripts
-          export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"
-          vx just docs-install
-
-      - name: Build documentation
-        run: vx just docs-build
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/build-docs
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v5

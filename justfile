@@ -125,8 +125,8 @@ test-ci-quick:
 # ============================================
 
 # Run linting checks
-lint:
-    vx cargo clippy --workspace --all-targets -- -D warnings -Aasync-fn-in-trait
+lint packages="--workspace":
+    vx cargo clippy {{packages}} --all-targets -- -D warnings -Aasync-fn-in-trait
 
 # Format code
 format:
@@ -153,8 +153,8 @@ format-check:
     vx cargo fmt --all -- --check
 
 # CI documentation build (no deps download)
-ci-docs:
-    vx cargo doc --all-features --no-deps --document-private-items
+ci-docs packages="":
+    vx cargo doc {{packages}} --all-features --no-deps --document-private-items
 
 # Check for inline tests
 check-inline-tests:

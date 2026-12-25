@@ -79,15 +79,6 @@ runs:
         which sccache || echo "sccache not found in PATH"
         sccache --version || echo "sccache version check failed"
 
-    - name: Cache sccache
-      uses: actions/cache@v6
-      with:
-        path: ${{ github.workspace }}/.cache/sccache
-        key: sccache-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-        restore-keys: |
-          sccache-v2-${{ runner.os }}-
-          sccache-v2-
-
     - name: Add Rust to PATH (Windows)
       if: runner.os == 'Windows'
       shell: pwsh
@@ -95,11 +86,14 @@ runs:
         $cargoPath = "$env:USERPROFILE\.cargo\bin"
         echo "$cargoPath" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
+    # Use sccache locally. Persist only the dependency cache below, not a
+    # second compiler-output archive for each lockfile and runner.
     - name: Cache Rust
       uses: Swatinem/rust-cache@v2
       with:
         prefix-key: ${{ inputs.cache-prefix-key }}
         shared-key: ${{ inputs.shared-key }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}
 
     - name: Start sccache server
       shell: bash

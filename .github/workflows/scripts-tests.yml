@@ -9,19 +9,33 @@ on:
     branches: [main, develop]
     paths:
       - "scripts/**"
+      - "!scripts/**/*.md"
       - "justfile"
       - ".github/workflows/ci.yml"
       - ".github/workflows/security-audit.yml"
       - ".github/workflows/scripts-tests.yml"
       - ".github/workflows/test-docker.yml"
+      - ".github/workflows/test-providers.yml"
+      - ".github/workflows/test-action.yml"
+      - ".github/workflows/benchmark.yml"
+      - ".github/workflows/codeql.yml"
+      - ".github/workflows/docs.yml"
+      - ".github/actions/**"
   pull_request:
     paths:
       - "scripts/**"
+      - "!scripts/**/*.md"
       - "justfile"
       - ".github/workflows/ci.yml"
       - ".github/workflows/security-audit.yml"
       - ".github/workflows/scripts-tests.yml"
       - ".github/workflows/test-docker.yml"
+      - ".github/workflows/test-providers.yml"
+      - ".github/workflows/test-action.yml"
+      - ".github/workflows/benchmark.yml"
+      - ".github/workflows/codeql.yml"
+      - ".github/workflows/docs.yml"
+      - ".github/actions/**"
   workflow_dispatch:
 
 permissions:

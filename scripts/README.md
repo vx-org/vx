@@ -2,6 +2,24 @@
 
 This directory contains helper scripts used around repository validation. For provider coverage, the **current source of truth** is the `vx test --ci` flow plus the recipes in `justfile`.
 
+## CI change selection
+
+`ci_plan.py` reads the GitHub event and Git history using Python 3.11+ before
+any native build. CI, CodeQL, benchmark, Docker, Action and Provider workflows
+use its outputs. Run the routing tests with
+`vx python -m unittest discover -s scripts/tests -p test_ci_plan.py`.
+
+- PRs use the branch point and the PR head. Pushes use the full before/after
+  range. Both sides of a rename count. Missing or suspect diffs select full
+  validation, as do manual runs. The full CI input also enables coverage.
+- README changes use offline link checks. Site changes build VitePress once,
+  in CI on PRs and in the Pages workflow on main.
+- Source changes include downstream packages from Cargo.lock. Test changes
+  select the owning package. Keep the extra build-script edges in sync with
+  `crates/vx-cli/build.rs` and the smoke-test inputs with their workflows.
+- The required CI gate checks the selected jobs. Release validation and
+  publishing keep their own triggers and evidence.
+
 ## Recommended Provider Test Entry Points
 
 ### Local development

@@ -2,12 +2,14 @@
 
 from pathlib import Path
 import re
-import shutil
-import subprocess
+import sys
 import unittest
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPOSITORY_ROOT / "scripts"))
+import ci_plan  # noqa: E402
+
 WORKFLOW = REPOSITORY_ROOT / ".github" / "workflows" / "test-docker.yml"
 SCRIPT_WORKFLOW = REPOSITORY_ROOT / ".github" / "workflows" / "scripts-tests.yml"
 
@@ -42,13 +44,9 @@ class DockerWorkflowTests(unittest.TestCase):
                 )[0]
                 self.assertIn('".github/workflows/test-docker.yml"', trigger)
 
-    @unittest.skipUnless(shutil.which("grep"), "grep is required for the Linux CI filter")
     def test_change_filter_selects_pin_and_existing_docker_inputs(self) -> None:
-        match = re.search(
-            r'''if echo "\$CHANGED" \| grep -qE '([^']+)'; then''', self.workflow
-        )
-        self.assertIsNotNone(match, "could not locate the actual Docker change filter")
-        pattern = match.group(1)
+        self.assertIn("python3 scripts/ci_plan.py", self.workflow)
+        self.assertIn("should_run: ${{ steps.filter.outputs.docker }}", self.workflow)
         cases = {
             "vx.toml": True,
             "vx.lock": True,
@@ -59,7 +57,7 @@ class DockerWorkflowTests(unittest.TestCase):
             "Cargo.toml": True,
             "Cargo.lock": True,
             "README.md\nvx.lock\ndocs/guide.md": True,
-            "": False,
+            "": True,  # Unknown or empty diffs fail open to full validation.
             "README.md\ndocs/guide.md": False,
             "docs/vx.toml": False,
             "nested/vx.lock": False,
@@ -69,15 +67,7 @@ class DockerWorkflowTests(unittest.TestCase):
         }
         for changed, expected in cases.items():
             with self.subTest(changed=changed):
-                result = subprocess.run(
-                    ["grep", "-qE", pattern],
-                    input=changed + "\n",
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                self.assertIn(result.returncode, (0, 1), result.stderr)
-                self.assertEqual(result.returncode == 0, expected)
+                self.assertEqual(ci_plan.plan(set(changed.splitlines()))["docker"], expected)
 
 
 if __name__ == "__main__":

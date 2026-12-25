@@ -1,6 +1,6 @@
 name: Performance Benchmark
 
-# Run benchmarks on every PR and main push to detect performance regressions
+# Measure changes to startup, config parsing, resolution and setup.
 on:
   push:
     branches: [main]
@@ -10,6 +10,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "tests/e2e_benchmark_tests.rs"
+      - ".github/workflows/benchmark.yml"
   pull_request:
     paths:
       - "crates/**"
@@ -17,6 +18,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "tests/e2e_benchmark_tests.rs"
+      - ".github/workflows/benchmark.yml"
   workflow_dispatch:
 
 permissions:
@@ -24,7 +26,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: benchmark-${{ github.event.pull_request.number || github.ref }}
+  group: benchmark-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -34,13 +36,29 @@ env:
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
 
 jobs:
+  check-changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.filter.outputs.benchmark }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Plan checks
+        id: filter
+        run: python3 scripts/ci_plan.py
+
   benchmark:
+    needs: check-changes
     name: Benchmark (${{ matrix.platform.name }})
     # Skip benchmarks for release commits (e.g., "chore: release v0.7.6") since
     # they only bump version numbers and don't affect performance.
     if: >-
-      github.event_name != 'push' ||
-      !startsWith(github.event.head_commit.message, 'chore: release')
+      needs.check-changes.outputs.should_run == 'true' &&
+      (github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'chore: release'))
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: ${{ matrix.platform.timeout_minutes }}
     env:
@@ -70,59 +88,13 @@ jobs:
         uses: ./
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
+          cache: "false"
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/setup-rust-sccache
         with:
-          targets: ${{ matrix.platform.target }}
-
-      - name: Install sccache
-        uses: taiki-e/install-action@v2
-        with:
-          tool: sccache
-
-      - name: Setup sccache path (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          # taiki-e/install-action installs to ~/.cargo/bin on Windows
-          $sccacheDir = "$env:USERPROFILE\.cargo\bin"
-          if (Test-Path "$sccacheDir\sccache.exe") {
-            echo "Found sccache at $sccacheDir\sccache.exe"
-            echo "$sccacheDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            & "$sccacheDir\sccache.exe" --version
-          } else {
-            # Try to find sccache in PATH
-            $sccachePath = (Get-Command sccache -ErrorAction SilentlyContinue).Source
-            if ($sccachePath) {
-              $sccacheDir = Split-Path $sccachePath
-              echo "Found sccache at $sccachePath"
-              echo "$sccacheDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            } else {
-              Write-Warning "sccache not found, disabling RUSTC_WRAPPER"
-              echo "RUSTC_WRAPPER=" >> $env:GITHUB_ENV
-            }
-          }
-
-      - name: Cache sccache
-        uses: actions/cache@v6
-        with:
-          path: ${{ github.workspace }}/.cache/sccache
-          key: sccache-benchmark-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            sccache-benchmark-${{ runner.os }}-
-            sccache-benchmark-
-
-      - name: Cache Rust
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: ${{ matrix.platform.target }}
-          shared-key: benchmark
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Start sccache server
-        shell: bash
-        run: sccache --start-server || true
+          rust-targets: ${{ matrix.platform.target }}
+          cache-prefix-key: ${{ matrix.platform.target }}
+          shared-key: build
 
       - name: Build release binary
         run: vx just build-release-target ${{ matrix.platform.target }}
@@ -220,7 +192,7 @@ jobs:
             benchmark_results.md
             benchmark.json
             benchmark_output.txt
-          retention-days: 30
+          retention-days: 1
 
       - name: Post benchmark summary
         shell: bash
@@ -232,7 +204,7 @@ jobs:
     name: Benchmark Summary
     runs-on: ubuntu-latest
     needs: benchmark
-    if: always()
+    if: always() && needs.benchmark.result != 'skipped'
     steps:
       - name: Download all benchmark artifacts
         uses: actions/download-artifact@v8

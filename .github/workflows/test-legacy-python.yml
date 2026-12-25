@@ -13,6 +13,8 @@ on:
       - "crates/vx-cli/**"
       - "crates/vx-resolver/**"
       - "crates/vx-starlark/**"
+      - "!crates/**/README*.md"
+      - "!crates/**/CHANGELOG*.md"
       - "scripts/test_legacy_python.py"
       - "scripts/tests/test_legacy_python_harness.py"
       - "tests/fixtures/legacy-python-build/**"
@@ -64,7 +66,7 @@ jobs:
           name: legacy-python-vx-${{ matrix.platform }}
           path: target/dev-fast/${{ matrix.binary }}
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 1
 
   acceptance:
     name: Legacy Python 3.7 (${{ matrix.platform }})
