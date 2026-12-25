@@ -485,11 +485,31 @@ fn get_download_url_from_lock(
         }
     }
 
+    resolve_locked_download_url_for_platform(
+        &lockfile,
+        locked_tool,
+        tool_name,
+        project_root,
+        &Platform::current(),
+    )
+}
+
+/// Resolve a locked tool download URL for an explicit target platform.
+///
+/// Legacy non-ABI Linux keys (e.g. `linux-x64`) were historically written for
+/// glibc hosts, so musl hosts must not fall back to them when an explicit
+/// `linux-<arch>-musl` entry is absent.
+pub fn resolve_locked_download_url_for_platform(
+    lockfile: &LockFile,
+    locked_tool: &LockedTool,
+    tool_name: &str,
+    project_root: &std::path::Path,
+    current_platform: &Platform,
+) -> Option<(String, String)> {
     // Use locked version
     let locked_version = locked_tool.version.clone();
 
     // Get the current platform string (ABI-aware lock key on Linux)
-    let current_platform = Platform::current();
     let current_plat = current_platform.lock_key();
     let current_triple = current_platform.rust_target_triple();
     let lock_plat = &lockfile.metadata.platform;
@@ -498,13 +518,15 @@ fn get_download_url_from_lock(
         vx_runtime::manifest_runtime::rez_source::expand_portable_lock_url(raw, project_root).ok()
     };
 
-    // Try platform-specific URLs first (works cross-platform), keeping
-    // legacy non-ABI Linux lock keys readable.
-    if let Some(url) = locked_tool
-        .platform_urls
-        .get(&current_plat)
-        .or_else(|| locked_tool.platform_urls.get(&current_platform.as_str()))
-        && let Some(expanded) = expand_url(url)
+    // Try platform-specific URLs first (works cross-platform). Legacy non-ABI
+    // Linux keys belong to glibc hosts, so never serve them to musl targets.
+    if let Some(url) = locked_tool.platform_urls.get(&current_plat).or_else(|| {
+        if current_platform.is_musl() {
+            None
+        } else {
+            locked_tool.platform_urls.get(&current_platform.as_str())
+        }
+    }) && let Some(expanded) = expand_url(url)
     {
         return Some((locked_version, expanded));
     }

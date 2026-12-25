@@ -15,32 +15,72 @@ pub enum Libc {
 impl Libc {
     /// Detect the current libc implementation at runtime
     ///
-    /// This checks if running on a musl-based system by examining /etc/os-release
-    /// or checking for musl-specific indicators.
+    /// This checks if running on a musl-based system by examining `VX_LIBC`,
+    /// `/etc/os-release`, and the presence of musl/glibc dynamic linkers.
     pub fn current() -> Self {
-        // First check if we're in a musl environment via environment variable
-        // This allows explicit override in containers
-        if std::env::var("VX_LIBC").ok().as_deref() == Some("musl") {
-            return Libc::Musl;
-        }
+        let vx_libc = std::env::var("VX_LIBC").ok();
+        let os_release = if cfg!(target_os = "linux") {
+            std::fs::read_to_string("/etc/os-release").ok()
+        } else {
+            None
+        };
+        let has_musl_loader = cfg!(target_os = "linux")
+            && (std::path::Path::new("/lib/ld-musl-x86_64.so.1").exists()
+                || std::path::Path::new("/lib/ld-musl-aarch64.so.1").exists());
+        let has_glibc_loader = cfg!(target_os = "linux")
+            && (std::path::Path::new("/lib64/ld-linux-x86-64.so.2").exists()
+                || std::path::Path::new("/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2").exists()
+                || std::path::Path::new("/lib/ld-linux-aarch64.so.1").exists()
+                || std::path::Path::new("/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1").exists());
 
-        // Only relevant for Linux
-        if !cfg!(target_os = "linux") {
-            return Libc::Gnu;
-        }
+        Self::detect_from(
+            vx_libc.as_deref(),
+            cfg!(target_os = "linux"),
+            os_release.as_deref(),
+            has_musl_loader,
+            has_glibc_loader,
+        )
+    }
 
-        // Check /etc/os-release for Alpine (uses musl)
-        if let Ok(content) = std::fs::read_to_string("/etc/os-release") {
-            let content_lower = content.to_lowercase();
-            if content_lower.contains("alpine") {
+    /// Resolve libc from explicit detection inputs.
+    ///
+    /// Keeping this pure allows deterministic unit testing across host OSes
+    /// and prevents false musl detection on Debian/Ubuntu hosts with
+    /// `musl-tools` installed alongside the host glibc dynamic linker.
+    #[doc(hidden)]
+    pub fn detect_from(
+        vx_libc: Option<&str>,
+        is_linux: bool,
+        os_release: Option<&str>,
+        has_musl_loader: bool,
+        has_glibc_loader: bool,
+    ) -> Self {
+        // Explicit override takes highest priority (supports both musl and gnu).
+        if let Some(value) = vx_libc.map(str::trim) {
+            if value.eq_ignore_ascii_case("musl") {
                 return Libc::Musl;
+            }
+            if value.eq_ignore_ascii_case("gnu") {
+                return Libc::Gnu;
             }
         }
 
-        // Check if /lib/ld-musl-*.so.1 exists (musl dynamic linker)
-        if std::path::Path::new("/lib/ld-musl-x86_64.so.1").exists()
-            || std::path::Path::new("/lib/ld-musl-aarch64.so.1").exists()
+        // Only relevant for Linux
+        if !is_linux {
+            return Libc::Gnu;
+        }
+
+        // Check /etc/os-release for Alpine (uses musl, even if gcompat adds a glibc stub).
+        if let Some(content) = os_release
+            && content.to_ascii_lowercase().contains("alpine")
         {
+            return Libc::Musl;
+        }
+
+        // Only treat the musl dynamic linker as authoritative when no host
+        // glibc dynamic linker is present (avoids misdetecting Debian/Ubuntu
+        // build hosts with `musl-tools` installed).
+        if has_musl_loader && !has_glibc_loader {
             return Libc::Musl;
         }
 
@@ -387,6 +427,10 @@ impl Platform {
             (Os::Linux, Arch::X86, Libc::Musl) => "i686-unknown-linux-musl",
             (Os::Linux, Arch::Arm, Libc::Musl) => "arm-unknown-linux-musleabihf",
             (Os::Linux, Arch::Armv7, Libc::Musl) => "armv7-unknown-linux-musleabihf",
+            (Os::Linux, Arch::PowerPC64, Libc::Musl) => "powerpc64-unknown-linux-musl",
+            (Os::Linux, Arch::PowerPC64LE, Libc::Musl) => "powerpc64le-unknown-linux-musl",
+            (Os::Linux, Arch::S390x, Libc::Musl) => "s390x-unknown-linux-musl",
+            (Os::Linux, Arch::Riscv64, Libc::Musl) => "riscv64gc-unknown-linux-musl",
             // Linux with glibc
             (Os::Linux, Arch::X86_64, Libc::Gnu) => "x86_64-unknown-linux-gnu",
             (Os::Linux, Arch::Aarch64, Libc::Gnu) => "aarch64-unknown-linux-gnu",

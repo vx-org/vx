@@ -258,6 +258,61 @@ fn test_linux_lock_key_includes_libc() {
     assert_eq!(win.lock_key(), "windows-x64");
 }
 
+#[rstest]
+#[case(Arch::PowerPC64, Libc::Musl, "powerpc64-unknown-linux-musl")]
+#[case(Arch::PowerPC64LE, Libc::Musl, "powerpc64le-unknown-linux-musl")]
+#[case(Arch::S390x, Libc::Musl, "s390x-unknown-linux-musl")]
+#[case(Arch::Riscv64, Libc::Musl, "riscv64gc-unknown-linux-musl")]
+#[case(Arch::PowerPC64, Libc::Gnu, "powerpc64-unknown-linux-gnu")]
+#[case(Arch::PowerPC64LE, Libc::Gnu, "powerpc64le-unknown-linux-gnu")]
+#[case(Arch::S390x, Libc::Gnu, "s390x-unknown-linux-gnu")]
+#[case(Arch::Riscv64, Libc::Gnu, "riscv64gc-unknown-linux-gnu")]
+fn test_linux_secondary_arch_target_triples_preserve_arch_and_libc(
+    #[case] arch: Arch,
+    #[case] libc: Libc,
+    #[case] expected: &str,
+) {
+    let platform = Platform::with_libc(Os::Linux, arch, libc);
+    assert_eq!(platform.rust_target_triple(), expected);
+}
+
+#[rstest]
+#[case(Some("musl"), false, None, false, true, Libc::Musl)]
+#[case(Some("gnu"), true, Some("ID=alpine"), true, false, Libc::Gnu)]
+#[case(Some(" GNU "), true, Some("ID=alpine"), true, false, Libc::Gnu)]
+#[case(None, false, Some("ID=alpine"), true, false, Libc::Gnu)]
+#[case(
+    None,
+    true,
+    Some("ID=alpine\nNAME=\"Alpine Linux\""),
+    true,
+    true,
+    Libc::Musl
+)]
+#[case(None, true, Some("ID=ubuntu"), true, true, Libc::Gnu)]
+#[case(None, true, Some("ID=debian"), true, false, Libc::Musl)]
+#[case(None, true, Some("ID=ubuntu"), false, true, Libc::Gnu)]
+#[case(None, true, None, false, false, Libc::Gnu)]
+fn test_libc_detect_from_signals(
+    #[case] vx_libc: Option<&str>,
+    #[case] is_linux: bool,
+    #[case] os_release: Option<&str>,
+    #[case] has_musl_loader: bool,
+    #[case] has_glibc_loader: bool,
+    #[case] expected: Libc,
+) {
+    assert_eq!(
+        Libc::detect_from(
+            vx_libc,
+            is_linux,
+            os_release,
+            has_musl_loader,
+            has_glibc_loader
+        ),
+        expected
+    );
+}
+
 #[test]
 fn test_ecosystem_contains() {
     assert!(Ecosystem::NodeJs.contains("node"));
