@@ -325,6 +325,7 @@ pub type DownloadDescriptorFn = Arc<
 pub type InstallLayoutFn = Arc<
     dyn Fn(
             String,
+            crate::platform::Platform,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<Option<serde_json::Value>>> + Send>,
         > + Send
@@ -1003,6 +1004,7 @@ impl ManifestDrivenRuntime {
     where
         F: Fn(
                 String,
+                crate::platform::Platform,
             ) -> std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<Option<serde_json::Value>>> + Send>,
             > + Send
@@ -1310,7 +1312,7 @@ impl ManifestDrivenRuntime {
             return true;
         };
 
-        match layout_fn(version.to_string()).await {
+        match layout_fn(version.to_string(), crate::platform::Platform::current()).await {
             Ok(Some(layout)) => {
                 let executable = self.resolve_exe_path_from_layout(install_dir, &layout);
                 let complete = self.layout_executable_exists(install_dir, &layout, ctx);
@@ -2046,7 +2048,7 @@ impl Runtime for ManifestDrivenRuntime {
         }
 
         if let Some(ref layout_fn) = self.install_layout_fn
-            && let Ok(Some(layout)) = layout_fn(version.to_string()).await
+            && let Ok(Some(layout)) = layout_fn(version.to_string(), platform.clone()).await
         {
             let exe_path = self.resolve_exe_path_from_layout(&install_path, &layout);
             if self.layout_executable_exists(&install_path, &layout, ctx) {

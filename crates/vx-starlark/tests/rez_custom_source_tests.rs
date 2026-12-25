@@ -19,6 +19,7 @@ fn windows_x64() -> PlatformInfo {
     PlatformInfo {
         os: "windows".to_string(),
         arch: "x64".to_string(),
+        libc: "unknown".to_string(),
         target: "x86_64-pc-windows-msvc".to_string(),
     }
 }
@@ -181,9 +182,19 @@ async fn custom_python_rez_source_rejects_unsupported_abi_or_arch_without_public
         .expect("load python provider")
         .with_rez_source(rez_source);
 
+    let libc = if os == "linux" {
+        if target.contains("musl") {
+            "musl"
+        } else {
+            "gnu"
+        }
+    } else {
+        "unknown"
+    };
     let platform = PlatformInfo {
         os: os.to_string(),
         arch: arch.to_string(),
+        libc: libc.to_string(),
         target: target.to_string(),
     };
 

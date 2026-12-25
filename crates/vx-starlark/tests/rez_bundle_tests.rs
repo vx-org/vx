@@ -100,6 +100,7 @@ fn python37_keeps_its_published_rez_bundle(
     let platform = PlatformInfo {
         os: os.to_string(),
         arch: arch.to_string(),
+        libc: if os == "linux" { "gnu" } else { "unknown" }.to_string(),
         target: target.to_string(),
     };
     let context = ProviderContext::new("python", std::env::temp_dir())
@@ -139,6 +140,7 @@ fn windows_x64() -> PlatformInfo {
     PlatformInfo {
         os: "windows".to_string(),
         arch: "x64".to_string(),
+        libc: "unknown".to_string(),
         target: "x86_64-pc-windows-msvc".to_string(),
     }
 }
@@ -147,6 +149,7 @@ fn windows_x86() -> PlatformInfo {
     PlatformInfo {
         os: "windows".to_string(),
         arch: "x86".to_string(),
+        libc: "unknown".to_string(),
         target: "i686-pc-windows-msvc".to_string(),
     }
 }
@@ -155,6 +158,7 @@ fn windows_gnu() -> PlatformInfo {
     PlatformInfo {
         os: "windows".to_string(),
         arch: "x64".to_string(),
+        libc: "unknown".to_string(),
         target: "x86_64-pc-windows-gnu".to_string(),
     }
 }
@@ -210,6 +214,7 @@ fn maps_supported_platform_to_an_immutable_bundle_asset(
     let platform = PlatformInfo {
         os: os.to_string(),
         arch: arch.to_string(),
+        libc: if os == "linux" { "gnu" } else { "unknown" }.to_string(),
         target: triple.to_string(),
     };
     let descriptor = call("download_url", &platform);
@@ -694,5 +699,42 @@ def download_url(_ctx, _version):
             .await
             .expect("offline check must not hit network for smart detect")
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn test_python37_rez_bundle_preserves_linux_abi_for_explicit_platform() {
+    let provider = StarlarkProvider::from_content("python", PYTHON_PROVIDER_SOURCE)
+        .await
+        .expect("load python provider");
+
+    let gnu = vx_runtime::Platform::with_libc(
+        vx_runtime::Os::Linux,
+        vx_runtime::Arch::X86_64,
+        vx_runtime::Libc::Gnu,
+    );
+    let musl = vx_runtime::Platform::with_libc(
+        vx_runtime::Os::Linux,
+        vx_runtime::Arch::X86_64,
+        vx_runtime::Libc::Musl,
+    );
+
+    let gnu_bundle = provider
+        .rez_bundle_for_platform("3.7.9", "python", &gnu)
+        .await
+        .expect("GNU Linux x64 should resolve published Python 3.7.9 Rez bundle")
+        .expect("GNU Linux x64 Rez bundle must be enabled");
+    assert_eq!(gnu_bundle.platform, "linux");
+    assert_eq!(gnu_bundle.architecture, "x86_64");
+    assert_eq!(gnu_bundle.program.as_path(), std::path::Path::new("python"));
+
+    let musl_err = provider
+        .rez_bundle_for_platform("3.7.9", "python", &musl)
+        .await
+        .expect_err("musl Linux x64 must reject GNU-only Python 3.7.9 Rez bundle");
+    let err_msg = musl_err.to_string();
+    assert!(
+        err_msg.contains("glibc") && err_msg.contains("musl"),
+        "expected glibc/musl mismatch message, got: {err_msg}"
     );
 }

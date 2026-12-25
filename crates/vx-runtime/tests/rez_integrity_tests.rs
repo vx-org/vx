@@ -376,7 +376,7 @@ async fn test_direct_download_rejects_conflicting_layout_and_checksum_sha256() {
                 }))
             })
         }))
-        .with_install_layout(|_| {
+        .with_install_layout(|_, _| {
             Box::pin(async {
                 Ok(Some(serde_json::json!({
                     "type": "archive",
@@ -414,7 +414,7 @@ async fn test_portable_reinstall_preserves_rez_receipt_in_shared_store_dir() {
                 ))
             })
         })
-        .with_install_layout(|_| {
+        .with_install_layout(|_, _| {
             Box::pin(async {
                 Ok(Some(serde_json::json!({
                     "type": "archive",

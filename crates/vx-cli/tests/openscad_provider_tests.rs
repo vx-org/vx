@@ -154,7 +154,7 @@ async fn test_openscad_appimage_cache_requires_extracted_entry_point() {
     let (_directory, ctx) = managed_cache_context();
     let layout = call("openscad", "install_layout", "linux", "x64", "2021.01");
     let runtime = ManifestDrivenRuntime::new("openscad", "openscad", ProviderSource::BuiltIn)
-        .with_install_layout(move |_| {
+        .with_install_layout(move |_, _| {
             let layout = layout.clone();
             Box::pin(async move { Ok(Some(layout)) })
         });

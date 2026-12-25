@@ -122,7 +122,7 @@ fn runtime(inline_url: bool) -> ManifestDrivenRuntime {
         .with_download_url(|_, _| {
             Box::pin(async { Ok(Some("https://example.invalid/sdk.zip".to_string())) })
         })
-        .with_install_layout(move |_| Box::pin(async move { Ok(Some(layout(inline_url))) }))
+        .with_install_layout(move |_, _| Box::pin(async move { Ok(Some(layout(inline_url))) }))
 }
 
 type RecordedDownload = (String, HashMap<String, String>);
@@ -176,7 +176,7 @@ async fn mirror_fallback_preserves_the_fixed_digest(#[case] inline_url: bool) {
         Arc::new(RealFileSystem::new()),
         installer.clone(),
     );
-    let runtime = runtime(inline_url).with_install_layout(move |_| {
+    let runtime = runtime(inline_url).with_install_layout(move |_, _| {
         Box::pin(async move {
             let mut layout = layout(inline_url);
             layout["sha256"] = "e".repeat(64).into();
@@ -209,7 +209,7 @@ async fn invalid_integrity_contract_never_falls_back_to_an_unchecked_download(
         Arc::new(RealFileSystem::new()),
         installer.clone(),
     );
-    let runtime = runtime(false).with_install_layout(move |_| {
+    let runtime = runtime(false).with_install_layout(move |_, _| {
         let invalid = invalid.clone();
         Box::pin(async move {
             match invalid {
@@ -232,7 +232,7 @@ async fn verified_layout_replaces_an_existing_install_without_a_matching_receipt
         Arc::new(RealFileSystem::new()),
         installer.clone(),
     );
-    let runtime = runtime(false).with_install_layout(|_| {
+    let runtime = runtime(false).with_install_layout(|_, _| {
         Box::pin(async {
             let mut layout = layout(false);
             layout["sha256"] = "e".repeat(64).into();
@@ -269,7 +269,7 @@ async fn incomplete_verified_layout_never_gets_a_completion_receipt() {
         Arc::new(RealFileSystem::new()),
         installer,
     );
-    let runtime = runtime(false).with_install_layout(|_| {
+    let runtime = runtime(false).with_install_layout(|_, _| {
         Box::pin(async {
             let mut layout = layout(false);
             layout["sha256"] = "e".repeat(64).into();
@@ -404,7 +404,7 @@ async fn test_manifest_cached_reader_holds_the_lock_through_layout_validation() 
         let validating = validating.clone();
         let release = release.clone();
         let calls = calls.clone();
-        move |_| {
+        move |_, _| {
             let validating = validating.clone();
             let release = release.clone();
             let first_call = calls.fetch_add(1, Ordering::SeqCst) == 0;

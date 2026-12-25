@@ -58,7 +58,7 @@ impl ManifestDrivenRuntime {
         let _install_lock = InstallLock::acquire(&install_path).await?;
 
         // Try Starlark-driven install_layout first (provides URL + strip_prefix + exe paths)
-        let layout_hint = self.resolve_layout_hint(version).await?;
+        let layout_hint = self.resolve_layout_hint(version, &platform).await?;
         if let Some(ref layout) = layout_hint {
             let url = layout
                 .get("url")
@@ -444,12 +444,16 @@ impl ManifestDrivenRuntime {
     ///
     /// Calls `install_layout_fn` once. Returns `None` if
     /// no layout function is set or the function returns `None`.
-    async fn resolve_layout_hint(&self, version: &str) -> Result<Option<serde_json::Value>> {
+    async fn resolve_layout_hint(
+        &self,
+        version: &str,
+        platform: &Platform,
+    ) -> Result<Option<serde_json::Value>> {
         let Some(layout_fn) = self.install_layout_fn.as_ref() else {
             return Ok(None);
         };
         // A malformed integrity contract must never degrade to an unchecked download.
-        layout_fn(version.to_string()).await
+        layout_fn(version.to_string(), platform.clone()).await
     }
 
     /// Download and extract a layout into `install_path`, returning the source

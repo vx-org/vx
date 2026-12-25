@@ -468,6 +468,7 @@ impl StarlarkEngine {
             "platform": {
                 "os":     ctx.platform.os,
                 "arch":   ctx.platform.arch,
+                "libc":   ctx.platform.libc,
                 "target": ctx.platform.target,
             },
             "env": ctx.env,

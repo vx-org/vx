@@ -152,7 +152,7 @@ pub fn create_invalid_source_provider(
                     let msg = e4.to_string();
                     Box::pin(async move { Err(anyhow::anyhow!("{msg}")) })
                 }))
-                .with_install_layout(move |_| {
+                .with_install_layout(move |_, _| {
                     let msg = e5.to_string();
                     Box::pin(async move { Err(anyhow::anyhow!("{msg}")) })
                 })

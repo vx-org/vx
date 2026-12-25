@@ -120,7 +120,7 @@ async fn test_freecad_managed_cache_requires_gui_and_console_binaries(
     );
     let mut runtime = ManifestDrivenRuntime::new(runtime_name, "freecad", ProviderSource::BuiltIn)
         .with_executable(executable)
-        .with_install_layout(move |_| {
+        .with_install_layout(move |_, _| {
             let layout = layout.clone();
             Box::pin(async move { Ok(Some(layout)) })
         });

@@ -11,8 +11,8 @@ use async_trait::async_trait;
 use rstest::rstest;
 use tempfile::TempDir;
 use vx_runtime::{
-    Arch, Ecosystem, HttpClient, Installer, ManifestDrivenRuntime, Os, Platform, ProviderSource,
-    RealFileSystem, RealPathProvider, Runtime, RuntimeContext, VersionInfo,
+    Arch, Ecosystem, HttpClient, Installer, Libc, ManifestDrivenRuntime, Os, Platform,
+    ProviderSource, RealFileSystem, RealPathProvider, Runtime, RuntimeContext, VersionInfo,
 };
 
 #[derive(Debug)]
@@ -122,7 +122,7 @@ async fn manifest_runtime_repairs_incomplete_managed_installation() {
         .with_download_url(|_, _| {
             Box::pin(async { Ok(Some("https://example.invalid/tool.zip".to_string())) })
         })
-        .with_install_layout(|_| {
+        .with_install_layout(|_, _| {
             Box::pin(async {
                 Ok(Some(serde_json::json!({
                     "executable_paths": ["bin/tool.exe"],
@@ -245,6 +245,72 @@ fn test_platform_current() {
 
     // Should detect something
     assert!(!platform.as_str().is_empty());
+}
+
+#[test]
+fn test_linux_lock_key_includes_libc() {
+    let gnu = Platform::with_libc(Os::Linux, Arch::X86_64, Libc::Gnu);
+    let musl = Platform::with_libc(Os::Linux, Arch::X86_64, Libc::Musl);
+    let win = Platform::new(Os::Windows, Arch::X86_64);
+
+    assert_eq!(gnu.lock_key(), "linux-x64-gnu");
+    assert_eq!(musl.lock_key(), "linux-x64-musl");
+    assert_eq!(win.lock_key(), "windows-x64");
+}
+
+#[rstest]
+#[case(Arch::PowerPC64, Libc::Musl, "powerpc64-unknown-linux-musl")]
+#[case(Arch::PowerPC64LE, Libc::Musl, "powerpc64le-unknown-linux-musl")]
+#[case(Arch::S390x, Libc::Musl, "s390x-unknown-linux-musl")]
+#[case(Arch::Riscv64, Libc::Musl, "riscv64gc-unknown-linux-musl")]
+#[case(Arch::PowerPC64, Libc::Gnu, "powerpc64-unknown-linux-gnu")]
+#[case(Arch::PowerPC64LE, Libc::Gnu, "powerpc64le-unknown-linux-gnu")]
+#[case(Arch::S390x, Libc::Gnu, "s390x-unknown-linux-gnu")]
+#[case(Arch::Riscv64, Libc::Gnu, "riscv64gc-unknown-linux-gnu")]
+fn test_linux_secondary_arch_target_triples_preserve_arch_and_libc(
+    #[case] arch: Arch,
+    #[case] libc: Libc,
+    #[case] expected: &str,
+) {
+    let platform = Platform::with_libc(Os::Linux, arch, libc);
+    assert_eq!(platform.rust_target_triple(), expected);
+}
+
+#[rstest]
+#[case(Some("musl"), false, None, false, true, Libc::Musl)]
+#[case(Some("gnu"), true, Some("ID=alpine"), true, false, Libc::Gnu)]
+#[case(Some(" GNU "), true, Some("ID=alpine"), true, false, Libc::Gnu)]
+#[case(None, false, Some("ID=alpine"), true, false, Libc::Gnu)]
+#[case(
+    None,
+    true,
+    Some("ID=alpine\nNAME=\"Alpine Linux\""),
+    true,
+    true,
+    Libc::Musl
+)]
+#[case(None, true, Some("ID=ubuntu"), true, true, Libc::Gnu)]
+#[case(None, true, Some("ID=debian"), true, false, Libc::Musl)]
+#[case(None, true, Some("ID=ubuntu"), false, true, Libc::Gnu)]
+#[case(None, true, None, false, false, Libc::Gnu)]
+fn test_libc_detect_from_signals(
+    #[case] vx_libc: Option<&str>,
+    #[case] is_linux: bool,
+    #[case] os_release: Option<&str>,
+    #[case] has_musl_loader: bool,
+    #[case] has_glibc_loader: bool,
+    #[case] expected: Libc,
+) {
+    assert_eq!(
+        Libc::detect_from(
+            vx_libc,
+            is_linux,
+            os_release,
+            has_musl_loader,
+            has_glibc_loader
+        ),
+        expected
+    );
 }
 
 #[test]

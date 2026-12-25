@@ -993,6 +993,7 @@ impl StarlarkProvider {
             "platform": {
                 "os": core_ctx.platform.os,
                 "arch": core_ctx.platform.arch,
+                "libc": core_ctx.platform.libc,
                 "target": core_ctx.platform.target,
             },
         });

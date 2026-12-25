@@ -9,7 +9,7 @@ use std::env;
 use std::path::PathBuf;
 use vx_paths::project::{LOCK_FILE_NAME, find_vx_config};
 use vx_resolver::{LockFile, LockedTool};
-use vx_runtime::{InstallResult, ProviderRegistry, RuntimeContext};
+use vx_runtime::{InstallResult, Platform, ProviderRegistry, RuntimeContext};
 use vx_starlark::provider::types::PackageAlias;
 
 /// Parse tool specification in format "tool", "tool@version", or "tool@version::exe"
@@ -485,20 +485,48 @@ fn get_download_url_from_lock(
         }
     }
 
+    resolve_locked_download_url_for_platform(
+        &lockfile,
+        locked_tool,
+        tool_name,
+        project_root,
+        &Platform::current(),
+    )
+}
+
+/// Resolve a locked tool download URL for an explicit target platform.
+///
+/// Legacy non-ABI Linux keys (e.g. `linux-x64`) were historically written for
+/// glibc hosts, so musl hosts must not fall back to them when an explicit
+/// `linux-<arch>-musl` entry is absent.
+pub fn resolve_locked_download_url_for_platform(
+    lockfile: &LockFile,
+    locked_tool: &LockedTool,
+    tool_name: &str,
+    project_root: &std::path::Path,
+    current_platform: &Platform,
+) -> Option<(String, String)> {
     // Use locked version
     let locked_version = locked_tool.version.clone();
 
-    // Get the current platform string (same format as lock file metadata)
-    let current_plat = current_platform_triple();
+    // Get the current platform string (ABI-aware lock key on Linux)
+    let current_plat = current_platform.lock_key();
+    let current_triple = current_platform.rust_target_triple();
     let lock_plat = &lockfile.metadata.platform;
 
     let expand_url = |raw: &str| -> Option<String> {
         vx_runtime::manifest_runtime::rez_source::expand_portable_lock_url(raw, project_root).ok()
     };
 
-    // Try platform-specific URLs first (works cross-platform)
-    if let Some(url) = locked_tool.platform_urls.get(&current_plat)
-        && let Some(expanded) = expand_url(url)
+    // Try platform-specific URLs first (works cross-platform). Legacy non-ABI
+    // Linux keys belong to glibc hosts, so never serve them to musl targets.
+    if let Some(url) = locked_tool.platform_urls.get(&current_plat).or_else(|| {
+        if current_platform.is_musl() {
+            None
+        } else {
+            locked_tool.platform_urls.get(&current_platform.as_str())
+        }
+    }) && let Some(expanded) = expand_url(url)
     {
         return Some((locked_version, expanded));
     }
@@ -507,7 +535,7 @@ fn get_download_url_from_lock(
     // The download_url is platform-specific (e.g., a Windows .zip URL recorded on
     // Windows), so using it on Linux would download the wrong archive.
     if let Some(download_url) = &locked_tool.download_url {
-        if current_plat == *lock_plat
+        if (*lock_plat == current_triple || *lock_plat == current_plat)
             && let Some(expanded) = expand_url(download_url)
         {
             return Some((locked_version, expanded));
@@ -516,25 +544,12 @@ fn get_download_url_from_lock(
             "Skipping lock file download URL for {} (lock platform: {}, current: {})",
             tool_name,
             lock_plat,
-            current_plat,
+            current_triple,
         );
     }
 
     // No matching URL — return version only so the runtime generates the correct URL
     None
-}
-
-/// Get current platform triple (same format as lockfile metadata)
-fn current_platform_triple() -> String {
-    let arch = std::env::consts::ARCH;
-    let os = std::env::consts::OS;
-    let os_str = match os {
-        "windows" => "pc-windows-msvc",
-        "macos" => "apple-darwin",
-        "linux" => "unknown-linux-gnu",
-        _ => os,
-    };
-    format!("{}-{}", arch, os_str)
 }
 
 /// Install a runtime quietly (for CI testing)

@@ -9,3 +9,4 @@ pub use args::Args;
 pub use handler::handle;
 pub use handler::handle_install;
 pub use handler::install_quiet;
+pub use handler::resolve_locked_download_url_for_platform;

@@ -1,8 +1,9 @@
 //! ProviderContext tests for vx-starlark
 
 use std::path::PathBuf;
+use vx_runtime::{Arch, Libc, Os, Platform};
 use vx_starlark::context::{InstallResult, PathManager, PlatformInfo, VersionInfo};
-use vx_starlark::{ProviderContext, SandboxConfig};
+use vx_starlark::{ProviderContext, SandboxConfig, StarlarkEngine};
 
 // ============================================================
 // PlatformInfo tests
@@ -33,6 +34,108 @@ fn test_platform_info_arch_is_known_value() {
         "arch '{}' is not a known value",
         platform.arch
     );
+}
+
+#[test]
+fn test_platform_info_preserves_linux_abi_in_target_and_context() {
+    let gnu = PlatformInfo::from_runtime_platform(&Platform::with_libc(
+        Os::Linux,
+        Arch::X86_64,
+        Libc::Gnu,
+    ));
+    let musl = PlatformInfo::from_runtime_platform(&Platform::with_libc(
+        Os::Linux,
+        Arch::X86_64,
+        Libc::Musl,
+    ));
+    let macos = PlatformInfo::from_runtime_platform(&Platform::new(Os::MacOS, Arch::Aarch64));
+
+    assert_eq!(gnu.libc, "gnu");
+    assert_eq!(gnu.target, "x86_64-unknown-linux-gnu");
+    assert_eq!(musl.libc, "musl");
+    assert_eq!(musl.target, "x86_64-unknown-linux-musl");
+    assert_eq!(macos.libc, "unknown");
+    assert_eq!(macos.target, "aarch64-apple-darwin");
+    assert_ne!(gnu.target, musl.target);
+}
+
+#[test]
+fn test_starlark_engine_exposes_linux_abi_to_hooks() {
+    let script = r#"
+def inspect(ctx, _version):
+    return {
+        "os": ctx.platform.os,
+        "arch": ctx.platform.arch,
+        "libc": ctx.platform.libc,
+        "target": ctx.platform.target,
+    }
+"#;
+    let engine = StarlarkEngine::new();
+    for (libc, expected_libc, expected_target) in [
+        (Libc::Gnu, "gnu", "x86_64-unknown-linux-gnu"),
+        (Libc::Musl, "musl", "x86_64-unknown-linux-musl"),
+    ] {
+        let info = PlatformInfo::from_runtime_platform(&Platform::with_libc(
+            Os::Linux,
+            Arch::X86_64,
+            libc,
+        ));
+        let ctx = ProviderContext::new("abi-test", PathBuf::from("/tmp/vx")).with_platform(&info);
+        let result = engine
+            .call_function(
+                std::path::Path::new("<test:abi>"),
+                script,
+                "inspect",
+                &ctx,
+                &[serde_json::json!("1.0.0")],
+            )
+            .expect("inspect hook should evaluate");
+        assert_eq!(result["os"], "linux");
+        assert_eq!(result["arch"], "x64");
+        assert_eq!(result["libc"], expected_libc);
+        assert_eq!(result["target"], expected_target);
+    }
+}
+
+#[tokio::test]
+async fn test_install_layout_for_platform_and_bridge_preserve_linux_abi() {
+    let script = r#"
+name = "abi-layout-test"
+description = "Verifies explicit target Platform propagation to install_layout"
+runtimes = [{"name": "abi-layout-test", "executable": "abi-layout-test"}]
+
+def install_layout(ctx, version):
+    return {
+        "type": "archive",
+        "strip_prefix": "abi-{}-{}-{}".format(version, ctx.platform.libc, ctx.platform.target),
+        "executable_paths": ["bin/abi-layout-test"],
+    }
+"#;
+    let provider = vx_starlark::StarlarkProvider::from_content("abi-layout-test", script)
+        .await
+        .expect("provider should load");
+    let layout_fn = vx_starlark::make_install_layout_fn("abi-layout-test", script);
+
+    for (libc, expected_prefix) in [
+        (Libc::Gnu, "abi-1.2.3-gnu-x86_64-unknown-linux-gnu"),
+        (Libc::Musl, "abi-1.2.3-musl-x86_64-unknown-linux-musl"),
+    ] {
+        let platform = Platform::with_libc(Os::Linux, Arch::X86_64, libc);
+
+        let layout = provider
+            .install_layout_for_platform("1.2.3", None, &platform)
+            .await
+            .expect("install_layout_for_platform should succeed")
+            .expect("install_layout descriptor should be present");
+        let direct_json = layout.to_flat_json();
+        assert_eq!(direct_json["strip_prefix"], expected_prefix);
+
+        let bridge_json = layout_fn("1.2.3".to_string(), platform)
+            .await
+            .expect("make_install_layout_fn should succeed")
+            .expect("bridge layout JSON should be present");
+        assert_eq!(bridge_json["strip_prefix"], expected_prefix);
+    }
 }
 
 // ============================================================

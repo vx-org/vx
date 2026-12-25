@@ -112,7 +112,7 @@ async fn portable_reinstall_keeps_existing_rez_bundle_packages() -> Result<()> {
                 ))
             })
         })
-        .with_install_layout(|_| Box::pin(async { Ok(Some(layout())) }));
+        .with_install_layout(|_, _| Box::pin(async { Ok(Some(layout())) }));
 
     let install_path = ctx.paths.version_store_dir("python", VERSION);
     std::fs::create_dir_all(install_path.join("python/3.7.9"))?;
@@ -283,7 +283,7 @@ async fn staging_copy_failure_aborts_reinstall_and_keeps_existing_rez_bundle() -
                 ))
             })
         })
-        .with_install_layout(|_| Box::pin(async { Ok(Some(layout())) }));
+        .with_install_layout(|_, _| Box::pin(async { Ok(Some(layout())) }));
 
     let install_path = ctx.paths.version_store_dir("python", VERSION);
     let rez_package = install_path.join("python/3.7.9/package.py");
@@ -337,7 +337,7 @@ async fn rez_scan_read_failure_aborts_reinstall_and_keeps_existing_rez_bundle() 
                 ))
             })
         })
-        .with_install_layout(|_| Box::pin(async { Ok(Some(layout())) }));
+        .with_install_layout(|_, _| Box::pin(async { Ok(Some(layout())) }));
 
     let install_path = ctx.paths.version_store_dir("python", VERSION);
     let rez_package = install_path.join("python/3.7.9/package.py");
@@ -390,7 +390,7 @@ async fn failed_restore_retry_commits_complete_install_with_rez_bundle() -> Resu
                 ))
             })
         })
-        .with_install_layout(|_| Box::pin(async { Ok(Some(verified_layout())) }));
+        .with_install_layout(|_, _| Box::pin(async { Ok(Some(verified_layout())) }));
 
     let install_path = ctx.paths.version_store_dir("python", VERSION);
     let rez_package = install_path.join("python/3.7.9/package.py");
@@ -455,7 +455,7 @@ async fn partial_old_tree_removal_retry_keeps_all_rez_bundle_packages() -> Resul
                 ))
             })
         })
-        .with_install_layout(|_| Box::pin(async { Ok(Some(layout())) }));
+        .with_install_layout(|_, _| Box::pin(async { Ok(Some(layout())) }));
 
     let install_path = ctx.paths.version_store_dir("python", VERSION);
     let rez_package = install_path.join("python/3.7.9/package.py");
@@ -538,7 +538,7 @@ async fn interrupted_first_extraction_retry_performs_fresh_install() -> Result<(
                 ))
             })
         })
-        .with_install_layout(|_| Box::pin(async { Ok(Some(layout())) }));
+        .with_install_layout(|_, _| Box::pin(async { Ok(Some(layout())) }));
 
     let install_path = ctx.paths.version_store_dir("python", VERSION);
     let staging_root = install_path
