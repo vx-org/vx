@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.9.42](https://github.com/vx-org/vx/compare/v0.9.41...v0.9.42) (2026-12-25)
+
+
+### Features
+
+* activate installed Rez bundles in project environments ([31f44bd](https://github.com/vx-org/vx/commit/31f44bd2528e6d2e7ec8f4e5ad2e7f6c8146104d))
+* activate Rez bundles in project environments ([3bc0e84](https://github.com/vx-org/vx/commit/3bc0e84a40e7f26a127545399f9177a7bc2798c5))
+
+
+### Bug Fixes
+
+* evict archives that fail extraction ([76a8a9a](https://github.com/vx-org/vx/commit/76a8a9aa216ef501bc615978c9e706e1e48544ea))
+* honor offline execution and bundled runtime pins ([b7f9ee9](https://github.com/vx-org/vx/commit/b7f9ee91b80f40f475777d4d9119c106dddc0125))
+* resolve project bundle pins consistently ([fc2c0ee](https://github.com/vx-org/vx/commit/fc2c0ee1018c7aa27b408d99f3930c40028bc54e))
+* **resolver:** guard bundled parent install behind auto_install ([5018649](https://github.com/vx-org/vx/commit/5018649aee7a7d85534f219a08d4203441799860))
+* **runtime:** align Rez activation with verified bundle gates ([54afbfc](https://github.com/vx-org/vx/commit/54afbfcd6f1d4e0b1ba6d2f13016c79b9d1b18c2))
+* **runtime:** enforce verified Rez receipts and offline bundled guard ([7692752](https://github.com/vx-org/vx/commit/7692752d7821bcbbae84e8c968217290b986c486))
+* **runtime:** enforce verified Rez receipts and offline bundled guard ([ad5566f](https://github.com/vx-org/vx/commit/ad5566fb33f1313b0165176b1122ba4127c35883))
+* **runtime:** guard installed Rez bundles with payload check ([3251093](https://github.com/vx-org/vx/commit/3251093a0f249ee8dde1383dfdb32e3352a06a84))
+* **runtime:** verify Rez activation against main integrity gates ([1e4d7c8](https://github.com/vx-org/vx/commit/1e4d7c8b9d8bd6e7278f1d44d26b17f6cb8bb2f1))
+
+
+### Documentation
+
+* **agents:** add CI resource planning and py37 LTS guidance ([#1258](https://github.com/vx-org/vx/issues/1258)) ([f6ef6ea](https://github.com/vx-org/vx/commit/f6ef6ea7a25d15af1f08f5e6795ed57e8e11869e))
+
 ## [0.9.41](https://github.com/vx-org/vx/compare/v0.9.40...v0.9.41) (2026-12-21)
 
 
