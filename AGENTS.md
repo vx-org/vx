@@ -124,3 +124,10 @@ vx doctor                # first stop when something fails
 ```
 
 This file follows the [AGENTS.md](https://agents.md/) open standard.
+
+## CI Resource & Runner Planning
+
+- **PR macOS gating**: gate hosted macOS jobs (`test-providers`, `test-action`, `benchmark`, CI lanes) behind the `ci:macos` label on ordinary PRs; run full macOS verification on `push: main`, `workflow_dispatch`, `schedule`, and releases.
+- **Runner pools**: pin native Rust/provider/release macOS jobs explicitly to `macos-15` (and `macos-15-intel` only for `x86_64-apple-darwin`). Never use retired `macos-13` or `macos-14`.
+- **Concurrency**: every PR workflow must set `concurrency` with `cancel-in-progress: true`.
+- **Python 3.7 LTS (through `2028-12-31`)**: maintain SHA-256 verified portable `vx-org/python` archives (Windows/Linux/macOS) and `ghcr.io/vx-org/python-3.7-builder:3.7.9` (pinned Rust `1.95` + `maturin 1.15`) so downstream `cp37` builds remain decoupled from upstream removals while Python 3.8+ builds use `abi3-py38`.
