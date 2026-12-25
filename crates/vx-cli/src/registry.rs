@@ -4,16 +4,17 @@
 //! All providers are loaded from `provider.star` files (RFC-0037).
 //! Static Rust providers are registered directly into the ProviderRegistry.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tracing::trace;
-use vx_paths::{PROJECT_VX_DIR, VxPaths, find_project_root};
+use vx_config::parse_config;
+use vx_paths::{PROJECT_VX_DIR, VxPaths, find_config_file_upward, find_project_root};
 use vx_runtime::{
     ConstraintRule, DependencyConstraint, ManifestVersionPattern, Provider, ProviderRegistry,
-    Runtime, RuntimeContext, init_constraints_from_star,
+    RezSourceInfo, Runtime, RuntimeContext, SourceAuthRule, init_constraints_from_star,
 };
-use vx_runtime_http::create_runtime_context;
+use vx_runtime_http::{create_runtime_context, create_runtime_context_with_auth};
 use vx_starlark::provider::types::PackageAlias;
 use vx_starlark::{StarMetadata, StarPackageAlias, StarlarkEngine};
 use vx_versions::{RangeOp, VersionConstraint, VersionRequest};
@@ -53,6 +54,268 @@ pub fn create_registry() -> ProviderRegistry {
     create_static_registry()
 }
 
+/// Resolved explicit Rez bundle source status for one provider.
+#[derive(Debug, Clone)]
+pub enum ActiveRezSource {
+    Valid(RezSourceInfo),
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, Default)]
+struct PendingRezSource {
+    source: Option<String>,
+    versions_url: Option<String>,
+    build: Option<String>,
+    release_tags: BTreeMap<String, String>,
+    token_env: Option<String>,
+    config_dir: Option<PathBuf>,
+    preserve_relative_identity: bool,
+    missing_source_error: Option<String>,
+}
+
+/// Map a runtime or alias name (e.g. `"pip"`, `"python3"`, `"rg"`) to its owning provider name.
+pub fn provider_name_for_tool(tool_name: &str) -> String {
+    for (prov, runtime_names) in PROVIDER_RUNTIME_NAMES {
+        if *prov == tool_name || runtime_names.contains(&tool_name) {
+            return (*prov).to_string();
+        }
+    }
+    for (prov, star_content) in load_star_overrides() {
+        if prov == tool_name
+            || extract_runtime_lookup_names(&prov, &star_content)
+                .iter()
+                .any(|n| n == tool_name)
+        {
+            return prov;
+        }
+    }
+    tool_name.to_string()
+}
+
+fn find_user_config_path() -> Option<PathBuf> {
+    if let Ok(cfg_dir) = std::env::var("VX_CONFIG_DIR")
+        && !cfg_dir.trim().is_empty()
+    {
+        let candidate = PathBuf::from(cfg_dir).join("config.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Ok(paths) = VxPaths::new() {
+        let in_config_dir = paths.config_dir.join("config.toml");
+        if in_config_dir.is_file() {
+            return Some(in_config_dir);
+        }
+        let in_base_dir = paths.base_dir.join("config.toml");
+        if in_base_dir.is_file() {
+            return Some(in_base_dir);
+        }
+    }
+    if std::env::var_os("VX_HOME").is_none()
+        && std::env::var_os("VX_CONFIG_DIR").is_none()
+        && let Some(dir) = dirs::config_dir()
+    {
+        let xdg_candidate = dir.join("vx").join("config.toml");
+        if xdg_candidate.is_file() {
+            return Some(xdg_candidate);
+        }
+    }
+    None
+}
+
+fn apply_config_layer(
+    pending: &mut HashMap<String, PendingRezSource>,
+    cfg: &vx_config::VxConfig,
+    config_dir: Option<&Path>,
+    preserve_relative_identity: bool,
+) {
+    for (raw_provider, p_cfg) in &cfg.providers {
+        let provider_name = provider_name_for_tool(raw_provider);
+        if p_cfg.source.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            pending.remove(&provider_name);
+            continue;
+        }
+        let entry = pending.entry(provider_name.clone()).or_default();
+        if let Some(ref src) = p_cfg.source {
+            entry.source = Some(src.clone());
+            entry.config_dir = config_dir.map(Path::to_path_buf);
+            entry.preserve_relative_identity = preserve_relative_identity;
+            entry.missing_source_error = None;
+            // New source replaces inherited build/tags unless specified in this layer.
+            entry.versions_url = p_cfg.versions_url.clone();
+            entry.build = p_cfg.build.clone();
+            entry.release_tags = p_cfg
+                .release_tags
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            entry.token_env = p_cfg.token_env.clone();
+        } else {
+            if p_cfg.versions_url.is_some() {
+                entry.versions_url = p_cfg.versions_url.clone();
+            }
+            if p_cfg.build.is_some() {
+                entry.build = p_cfg.build.clone();
+            }
+            if !p_cfg.release_tags.is_empty() {
+                entry.release_tags = p_cfg
+                    .release_tags
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+            }
+            if p_cfg.token_env.is_some() {
+                entry.token_env = p_cfg.token_env.clone();
+            }
+            if entry.source.is_none()
+                && (p_cfg.versions_url.is_some()
+                    || p_cfg.build.is_some()
+                    || !p_cfg.release_tags.is_empty()
+                    || p_cfg.token_env.is_some())
+            {
+                entry.missing_source_error = Some(format!(
+                    "[providers.{raw_provider}] sets Rez source fields without configuring 'source'"
+                ));
+            }
+        }
+    }
+
+    for tool_map in [&cfg.runtimes, &cfg.tools] {
+        for (tool_name, tool_ver) in tool_map {
+            let Some(t_cfg) = (match tool_ver {
+                vx_config::ToolVersion::Detailed(d) => Some(d),
+                vx_config::ToolVersion::Simple(_) => None,
+            }) else {
+                continue;
+            };
+            if t_cfg.source.is_none() && t_cfg.build.is_none() && t_cfg.token_env.is_none() {
+                continue;
+            }
+            let provider_name = provider_name_for_tool(tool_name);
+            if t_cfg.source.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                pending.remove(&provider_name);
+                continue;
+            }
+            let entry = pending.entry(provider_name).or_default();
+            if let Some(ref src) = t_cfg.source {
+                let same_layer_provider = cfg.providers.get(tool_name).or_else(|| {
+                    let p = provider_name_for_tool(tool_name);
+                    cfg.providers.get(&p)
+                });
+                entry.source = Some(src.clone());
+                entry.config_dir = config_dir.map(Path::to_path_buf);
+                entry.preserve_relative_identity = preserve_relative_identity;
+                entry.missing_source_error = None;
+                entry.versions_url = same_layer_provider.and_then(|p| p.versions_url.clone());
+                entry.release_tags = same_layer_provider
+                    .map(|p| {
+                        p.release_tags
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                entry.build = t_cfg
+                    .build
+                    .clone()
+                    .or_else(|| same_layer_provider.and_then(|p| p.build.clone()));
+                entry.token_env = t_cfg
+                    .token_env
+                    .clone()
+                    .or_else(|| same_layer_provider.and_then(|p| p.token_env.clone()));
+            } else {
+                if t_cfg.build.is_some() {
+                    entry.build = t_cfg.build.clone();
+                }
+                if t_cfg.token_env.is_some() {
+                    entry.token_env = t_cfg.token_env.clone();
+                }
+                if entry.source.is_none() {
+                    entry.missing_source_error = Some(format!(
+                        "[tools.{tool_name}] sets Rez 'build' or 'token_env' without a configured 'source'"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Resolve all active explicit Rez bundle sources from user `config.toml` and project `vx.toml`.
+///
+/// Project configuration takes precedence over user configuration; setting `source = ""`
+/// in project configuration clears an inherited user source and restores default provider behavior.
+pub fn active_rez_sources() -> HashMap<String, ActiveRezSource> {
+    let mut pending: HashMap<String, PendingRezSource> = HashMap::new();
+
+    if let Some(user_path) = find_user_config_path()
+        && let Ok(user_cfg) = parse_config(&user_path)
+    {
+        apply_config_layer(&mut pending, &user_cfg, user_path.parent(), false);
+    }
+
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(project_path) = find_config_file_upward(&cwd)
+        && let Ok(project_cfg) = parse_config(&project_path)
+    {
+        apply_config_layer(&mut pending, &project_cfg, project_path.parent(), true);
+    }
+
+    let mut resolved = HashMap::new();
+    for (provider_name, item) in pending {
+        if let Some(err) = item.missing_source_error {
+            resolved.insert(provider_name, ActiveRezSource::Invalid(err));
+            continue;
+        }
+        let Some(ref raw_source) = item.source else {
+            continue;
+        };
+        match RezSourceInfo::resolve(
+            &provider_name,
+            raw_source,
+            item.versions_url.as_deref(),
+            item.build.as_deref(),
+            &item.release_tags,
+            item.token_env.as_deref(),
+            item.config_dir.as_deref(),
+            item.preserve_relative_identity,
+        ) {
+            Ok(info) => {
+                resolved.insert(provider_name, ActiveRezSource::Valid(info));
+            }
+            Err(err) => {
+                resolved.insert(provider_name, ActiveRezSource::Invalid(err.to_string()));
+            }
+        }
+    }
+    resolved
+}
+
+/// Look up the active explicit Rez source for a runtime/tool or provider name.
+pub fn active_rez_source_for_tool(tool_name: &str) -> Option<Result<RezSourceInfo, String>> {
+    let provider_name = provider_name_for_tool(tool_name);
+    let mut sources = active_rez_sources();
+    match sources.remove(&provider_name) {
+        Some(ActiveRezSource::Valid(info)) => Some(Ok(info)),
+        Some(ActiveRezSource::Invalid(err)) => Some(Err(err)),
+        None => None,
+    }
+}
+
+/// Collect origin-scoped authentication rules for all valid configured Rez sources.
+pub fn active_source_auth_rules() -> Vec<SourceAuthRule> {
+    let mut rules: Vec<SourceAuthRule> = Vec::new();
+    for entry in active_rez_sources().into_values() {
+        if let ActiveRezSource::Valid(source) = entry {
+            for rule in source.auth_rules() {
+                if !rules.iter().any(|existing| existing.origin == rule.origin) {
+                    rules.push(rule);
+                }
+            }
+        }
+    }
+    rules
+}
+
 /// Build a registry using static registration only.
 ///
 /// All builtin providers are loaded from `ALL_PROVIDER_STARS`, which is
@@ -60,17 +323,24 @@ pub fn create_registry() -> ProviderRegistry {
 /// directory. Any provider name is supported — no Rust identifier constraints.
 fn create_static_registry() -> ProviderRegistry {
     let registry = ProviderRegistry::new();
+    let rez_sources = active_rez_sources();
 
     // Register all builtin providers lazily from the compile-time generated array.
     // build.rs scans vx-providers/*/provider.star and embeds them all here.
     // Providers are only materialized when a runtime is actually requested.
     for (name, star_content) in ALL_PROVIDER_STARS {
-        register_builtin_provider_lazy(&registry, name, star_content);
+        register_builtin_provider_lazy(
+            &registry,
+            name,
+            star_content,
+            rez_sources.get(*name).cloned(),
+        );
     }
 
     // User / project-level providers added via `vx provider add`
     for (name, star_content) in load_star_overrides() {
-        register_dynamic_provider_lazy(&registry, name, star_content);
+        let override_source = rez_sources.get(&name).cloned();
+        register_dynamic_provider_lazy(&registry, name, star_content, override_source);
     }
 
     registry
@@ -80,12 +350,21 @@ fn register_builtin_provider_lazy(
     registry: &ProviderRegistry,
     name: &'static str,
     star_content: &'static str,
+    rez_source: Option<ActiveRezSource>,
 ) {
     let runtime_names = builtin_runtime_lookup_names(name);
     registry.register_lazy(
         name.to_string(),
         runtime_names,
-        Box::new(move || vx_starlark::create_provider(name, star_content)),
+        Box::new(move || match rez_source.clone() {
+            Some(ActiveRezSource::Valid(source)) => {
+                vx_starlark::create_provider_with_rez_source(name, star_content, Some(source))
+            }
+            Some(ActiveRezSource::Invalid(err)) => {
+                vx_starlark::create_invalid_source_provider(name, star_content, err)
+            }
+            None => vx_starlark::create_provider(name, star_content),
+        }),
     );
 }
 
@@ -103,14 +382,27 @@ fn builtin_runtime_lookup_names(provider_name: &str) -> Vec<String> {
     vec![provider_name.to_string()]
 }
 
-fn register_dynamic_provider_lazy(registry: &ProviderRegistry, name: String, star_content: String) {
+fn register_dynamic_provider_lazy(
+    registry: &ProviderRegistry,
+    name: String,
+    star_content: String,
+    rez_source: Option<ActiveRezSource>,
+) {
     let runtime_names = extract_runtime_lookup_names(&name, &star_content);
     let provider_name = name.clone();
 
     registry.register_lazy(
         provider_name,
         runtime_names,
-        Box::new(move || vx_starlark::create_provider(&name, &star_content)),
+        Box::new(move || match rez_source.clone() {
+            Some(ActiveRezSource::Valid(source)) => {
+                vx_starlark::create_provider_with_rez_source(&name, &star_content, Some(source))
+            }
+            Some(ActiveRezSource::Invalid(err)) => {
+                vx_starlark::create_invalid_source_provider(&name, &star_content, err)
+            }
+            None => vx_starlark::create_provider(&name, &star_content),
+        }),
     );
 }
 
@@ -191,6 +483,8 @@ fn collect_star_files(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
 async fn init_provider_handles_inner() {
     use vx_starlark::handle::{ProviderHandle, global_registry_mut};
 
+    let rez_sources = active_rez_sources();
+
     // Build all ProviderHandles concurrently before acquiring the write lock.
     // This moves the Starlark parsing work (CPU-bound) out of the critical section.
     let mut futures: Vec<tokio::task::JoinHandle<(&str, Result<ProviderHandle, _>)>> = Vec::new();
@@ -198,8 +492,14 @@ async fn init_provider_handles_inner() {
     for (name, star_content) in ALL_PROVIDER_STARS {
         let name: &'static str = name;
         let star_content: &'static str = star_content;
+        let valid_source = match rez_sources.get(name) {
+            Some(ActiveRezSource::Valid(s)) => Some(s.clone()),
+            _ => None,
+        };
         futures.push(tokio::task::spawn(async move {
-            let result = ProviderHandle::from_content(name, star_content).await;
+            let result = ProviderHandle::from_content(name, star_content)
+                .await
+                .map(|h| h.with_rez_source_opt(valid_source));
             (name, result)
         }));
     }
@@ -232,8 +532,13 @@ async fn init_provider_handles_inner() {
 
     // 2. User / project-level overrides (vx provider add) — serial, few entries
     for (name, star_content) in load_star_overrides() {
-        match reg.register_dynamic(&name, star_content).await {
-            Ok(()) => {
+        let valid_source = match rez_sources.get(&name) {
+            Some(ActiveRezSource::Valid(s)) => Some(s.clone()),
+            _ => None,
+        };
+        match ProviderHandle::from_string(&name, star_content).await {
+            Ok(handle) => {
+                reg.insert_handle(handle.with_rez_source_opt(valid_source));
                 trace!(provider = %name, "Registered user ProviderHandle");
             }
             Err(e) => {
@@ -573,15 +878,29 @@ pub fn build_runtime_map() -> vx_resolver::RuntimeMap {
         return RuntimeMap::empty();
     };
 
+    let rez_sources = active_rez_sources();
     let mut map = RuntimeMap::empty();
 
     for (_name, handle) in registry.iter() {
+        let provider_rez_source = rez_sources.get(handle.name());
         for runtime_meta in handle.runtime_metas() {
             let mut spec = RuntimeSpec::new(&runtime_meta.name, &runtime_meta.description);
             spec.executable = Some(runtime_meta.executable.clone());
             spec.aliases = runtime_meta.aliases.clone();
             spec.priority = runtime_meta.priority as i32;
             spec.command_prefix = runtime_meta.command_prefix.clone();
+
+            match provider_rez_source {
+                Some(ActiveRezSource::Valid(source)) => {
+                    spec.store_name = Some(source.store_name.clone());
+                    spec.custom_source = true;
+                }
+                Some(ActiveRezSource::Invalid(_)) => {
+                    spec.store_name = Some(format!("{}-rez-invalid", handle.name()));
+                    spec.custom_source = true;
+                }
+                None => {}
+            }
 
             // Handle bundled_with: add a provided_by dependency so the resolver
             // looks in the parent runtime's store directory for this executable.
@@ -597,7 +916,7 @@ pub fn build_runtime_map() -> vx_resolver::RuntimeMap {
 
             // Register system_paths glob patterns for detection
             // (e.g., MSVC cl.exe paths that are not on system PATH)
-            if !runtime_meta.system_paths.is_empty() {
+            if !spec.custom_source && !runtime_meta.system_paths.is_empty() {
                 map.register_system_paths(
                     runtime_meta.name.clone(),
                     runtime_meta.system_paths.clone(),
@@ -626,7 +945,12 @@ pub fn get_runtime_platform_label(runtime_name: &str) -> Option<String> {
 
 /// Create a runtime context for operations
 pub fn create_context() -> anyhow::Result<RuntimeContext> {
-    create_runtime_context()
+    let auth_rules = active_source_auth_rules();
+    if auth_rules.is_empty() {
+        create_runtime_context()
+    } else {
+        create_runtime_context_with_auth(auth_rules)
+    }
 }
 
 /// Extension trait for ProviderRegistry to provide convenience methods

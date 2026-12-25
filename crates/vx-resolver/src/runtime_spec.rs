@@ -43,6 +43,15 @@ pub struct RuntimeSpec {
 
     /// Ecosystem this runtime belongs to
     pub ecosystem: Ecosystem,
+
+    /// Optional explicit store directory name override (e.g. `<provider>-rez-<hash>`)
+    #[serde(default)]
+    pub store_name: Option<String>,
+
+    /// True when this runtime uses an explicitly configured artifact source and
+    /// must never silently fall back to host `PATH` binaries.
+    #[serde(default)]
+    pub custom_source: bool,
 }
 
 /// Runtime dependency specification
@@ -91,6 +100,8 @@ impl RuntimeSpec {
             auto_installable: true,
             priority: 0,
             ecosystem: Ecosystem::Generic,
+            store_name: None,
+            custom_source: false,
         }
     }
 

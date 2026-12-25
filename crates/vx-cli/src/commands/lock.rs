@@ -295,10 +295,14 @@ async fn resolve_tool_with_dependencies(
         }
         Err(e) => {
             eprintln!("  ✗ Failed to resolve {}: {}", tool_name, e);
-            if !update {
-                // Keep existing lock entry if not updating
+            let has_custom_source =
+                crate::registry::active_rez_source_for_tool(tool_name).is_some();
+            if !update && !has_custom_source {
+                // Keep existing lock entry if not updating (except when a custom source
+                // failed validation/resolution, which must fail closed).
                 if let Some(existing) = existing_lock
                     && let Some(existing_tool) = existing.get_tool(tool_name)
+                    && !existing_tool.metadata.contains_key("rez_source_id")
                 {
                     lock.lock_tool(tool_name.to_string(), existing_tool.clone());
                     return true; // Kept existing, so not a failure
@@ -335,11 +339,27 @@ fn get_tools_to_resolve(
             continue;
         }
 
-        // Otherwise, only include tools not in lock file or with changed version
+        let source_changed = match (
+            existing_lock,
+            crate::registry::active_rez_source_for_tool(name),
+        ) {
+            (_, Some(Err(_))) => true,
+            (Some(lock), Some(Ok(source))) => lock.get_tool(name).is_none_or(|locked| {
+                locked.source != source.source_id
+                    || locked.metadata.get("rez_source_id").map(String::as_str)
+                        != Some(source.identity_hash.as_str())
+            }),
+            (Some(lock), None) => lock
+                .get_tool(name)
+                .is_some_and(|locked| locked.metadata.contains_key("rez_source_id")),
+            (None, _) => true,
+        };
+
+        // Otherwise, only include tools not in lock file or with changed version/source
         match existing_lock {
             Some(lock) => {
                 if let Some(locked) = lock.get_tool(name) {
-                    if locked.resolved_from != version_str {
+                    if locked.resolved_from != version_str || source_changed {
                         tools.push((name.clone(), version_str));
                     }
                 } else {
@@ -355,6 +375,20 @@ fn get_tools_to_resolve(
     tools
 }
 
+fn collect_expected_rez_sources(config: &VxConfig) -> Result<BTreeMap<String, (String, String)>> {
+    let mut expected = BTreeMap::new();
+    for name in config.tools.keys() {
+        match crate::registry::active_rez_source_for_tool(name) {
+            Some(Ok(source)) => {
+                expected.insert(name.clone(), (source.source_id, source.identity_hash));
+            }
+            Some(Err(err)) => return Err(anyhow::anyhow!("{err}")),
+            None => {}
+        }
+    }
+    Ok(expected)
+}
+
 /// Resolve a single tool's version
 async fn resolve_tool_version(
     registry: &ProviderRegistry,
@@ -364,6 +398,12 @@ async fn resolve_tool_version(
     version_str: &str,
     verbose: bool,
 ) -> Result<LockedTool> {
+    let active_rez_source = match crate::registry::active_rez_source_for_tool(tool_name) {
+        Some(Ok(source)) => Some(source),
+        Some(Err(err)) => return Err(anyhow::anyhow!("{err}")),
+        None => None,
+    };
+
     // Find provider for this tool
     let provider = registry
         .get_provider(tool_name)
@@ -429,9 +469,9 @@ async fn resolve_tool_version(
     let versions = runtime.fetch_versions(ctx).await?;
 
     if versions.is_empty() {
-        // Even with no remote versions, check if the tool is installed locally
-        if let Some(locked) =
-            try_lock_from_store(tool_name, version_str, &Ecosystem::Generic, verbose)?
+        if active_rez_source.is_none()
+            && let Some(locked) =
+                try_lock_from_store(tool_name, version_str, &Ecosystem::Generic, verbose)?
         {
             return Ok(locked);
         }
@@ -498,9 +538,10 @@ async fn resolve_tool_version(
         match solver.resolve(tool_name, &request, &versions, &ecosystem) {
             Ok(resolved) => resolved,
             Err(e) => {
-                // Fallback: lock from installed store version
-                if let Some(locked) =
-                    try_lock_from_store(tool_name, version_str, &ecosystem, verbose)?
+                // Fallback: lock from installed store version (disabled for explicit custom sources)
+                if active_rez_source.is_none()
+                    && let Some(locked) =
+                        try_lock_from_store(tool_name, version_str, &ecosystem, verbose)?
                 {
                     return Ok(locked);
                 }
@@ -523,22 +564,32 @@ async fn resolve_tool_version(
     //
     // `version_string()` keeps the upstream tag for version schemes that do not
     // round-trip through a normalized `Version` (e.g. vcpkg's "2025-12-16").
-    let mut locked = LockedTool::new(resolved.version_string(), resolved.source.clone())
+    let locked_source = active_rez_source
+        .as_ref()
+        .map(|s| s.source_id.clone())
+        .unwrap_or_else(|| resolved.source.clone());
+    let mut locked = LockedTool::new(resolved.version_string(), locked_source)
         .with_resolved_from(version_str)
         .with_ecosystem(ecosystem);
 
     // Generate platform-specific download URLs for cross-platform reproducibility.
     // This allows vx.lock to be used on any platform without re-resolving versions.
     let mut found_any_url = false;
+    let mut current_raw_url: Option<String> = None;
     let current_platform = vx_runtime::Platform::current();
     for platform in common_platforms() {
         let platform_key = platform.as_str();
         if let Ok(Some(url)) = runtime.download_url(&download_version, &platform).await {
+            let portable_url = active_rez_source
+                .as_ref()
+                .map(|s| s.portable_lock_url(&url))
+                .unwrap_or_else(|| url.clone());
             // Also set the current platform URL as the primary download_url
             if platform == current_platform {
-                locked = locked.with_download_url(url.clone());
+                current_raw_url = Some(url);
+                locked = locked.with_download_url(portable_url.clone());
             }
-            locked = locked.with_platform_url(platform_key, url);
+            locked = locked.with_platform_url(platform_key, portable_url);
             found_any_url = true;
         }
     }
@@ -550,6 +601,22 @@ async fn resolve_tool_version(
     // Copy metadata
     for (key, value) in &resolved.metadata {
         locked = locked.with_metadata(key.clone(), value.clone());
+    }
+
+    if let Some(ref rez_source) = active_rez_source {
+        let release_tag = rez_source.resolve_release_tag(provider.name(), &download_version)?;
+        locked = locked
+            .with_metadata("rez_build", release_tag)
+            .with_metadata("rez_source_id", rez_source.identity_hash.clone());
+
+        if let Some(ref raw_url) = current_raw_url
+            && let Ok(sidecar) = ctx.http.get(&format!("{raw_url}.sha256")).await
+            && let Some(first_token) = sidecar.split_whitespace().next()
+            && first_token.len() == 64
+            && first_token.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            locked = locked.with_checksum(format!("sha256:{}", first_token.to_ascii_lowercase()));
+        }
     }
 
     Ok(locked)
@@ -743,8 +810,9 @@ pub async fn handle_check(verbose: bool) -> Result<()> {
         .map(|(k, v)| (k.clone(), get_version_string(v)))
         .collect();
 
-    // Check consistency
-    let inconsistencies = lock.check_consistency(&config_tools);
+    // Check consistency (including configured Rez artifact sources and builds)
+    let expected_rez_sources = collect_expected_rez_sources(&config)?;
+    let inconsistencies = lock.check_consistency_with_sources(&config_tools, &expected_rez_sources);
 
     if inconsistencies.is_empty() {
         println!("✓ {} is consistent with vx.toml", LOCK_FILE_NAME);

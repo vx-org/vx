@@ -47,13 +47,32 @@ impl StarlarkProvider {
         let cache = global_version_cache();
 
         let engine = StarlarkEngine::new();
-        let result = engine.call_function(
-            &self.script_path,
-            &self.script_content,
-            "fetch_versions",
-            ctx,
-            &[],
-        );
+        let result = if ctx.rez_source.is_some() {
+            match engine.call_function(
+                &self.script_path,
+                &self.script_content,
+                "rez_fetch_versions",
+                ctx,
+                &[],
+            ) {
+                Err(Error::FunctionNotFound { .. }) => engine.call_function(
+                    &self.script_path,
+                    &self.script_content,
+                    "fetch_versions",
+                    ctx,
+                    &[],
+                ),
+                other => other,
+            }
+        } else {
+            engine.call_function(
+                &self.script_path,
+                &self.script_content,
+                "fetch_versions",
+                ctx,
+                &[],
+            )
+        };
 
         // For multi-runtime providers (e.g. build-tools with just/cmake/ninja),
         // the cache key must include the runtime name so that each runtime gets
@@ -63,6 +82,9 @@ impl StarlarkProvider {
             Some(rt) if !rt.is_empty() => format!("{}/{}", provider_name, rt),
             _ => provider_name.clone(),
         };
+        if let Some(ref source) = ctx.rez_source {
+            cache_key = format!("{cache_key}#rez-{}", source.identity_hash);
+        }
         if result
             .as_ref()
             .ok()
@@ -108,7 +130,8 @@ impl StarlarkProvider {
                 else if let Some(type_str) = json.get("__type").and_then(|t| t.as_str())
                     && type_str == "fetch_json_versions"
                 {
-                    self.resolve_fetch_json_versions_descriptor(&json).await
+                    self.resolve_fetch_json_versions_descriptor(&json, ctx.rez_source.as_ref())
+                        .await
                 } else if json.get("__type").and_then(|kind| kind.as_str())
                     == Some("fetch_html_versions")
                 {
@@ -336,6 +359,7 @@ impl StarlarkProvider {
     async fn resolve_fetch_json_versions_descriptor(
         &self,
         descriptor: &serde_json::Value,
+        rez_source: Option<&vx_runtime::RezSourceInfo>,
     ) -> Result<Vec<VersionInfo>> {
         let url = descriptor
             .get("url")
@@ -484,7 +508,7 @@ impl StarlarkProvider {
             .with_name(format!("fetch_json_versions({})", transform))
             .build();
 
-        let ctx = build_minimal_runtime_ctx();
+        let ctx = build_minimal_runtime_ctx_with_source(rez_source.cloned());
         let runtime_versions = fetcher
             .fetch(&ctx)
             .await
@@ -1389,10 +1413,16 @@ impl StarlarkProvider {
 /// no-op implementations. It is used to drive `vx-version-fetcher` fetchers
 /// without pulling in the full `vx-runtime-http` dependency.
 pub(crate) fn build_minimal_runtime_ctx() -> vx_runtime::RuntimeContext {
+    build_minimal_runtime_ctx_with_source(None)
+}
+
+pub(crate) fn build_minimal_runtime_ctx_with_source(
+    rez_source: Option<vx_runtime::RezSourceInfo>,
+) -> vx_runtime::RuntimeContext {
     use std::sync::Arc;
     use vx_runtime::{MockFileSystem, MockInstaller, MockPathProvider, RuntimeContext};
 
-    let http = Arc::new(StarlarkHttpClient::new());
+    let http = Arc::new(StarlarkHttpClient::new().with_rez_source(rez_source));
     let fs = Arc::new(MockFileSystem::new());
     let paths = Arc::new(MockPathProvider::new("/tmp/vx-starlark"));
     let installer = Arc::new(MockInstaller::new());
@@ -1404,6 +1434,7 @@ pub(crate) fn build_minimal_runtime_ctx() -> vx_runtime::RuntimeContext {
 /// Only `get_json_value` is used by `vx-version-fetcher` fetchers.
 struct StarlarkHttpClient {
     client: reqwest::Client,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
 }
 
 impl StarlarkHttpClient {
@@ -1415,33 +1446,73 @@ impl StarlarkHttpClient {
             .http1_only()
             .build()
             .unwrap_or_default();
-        Self { client }
+        Self {
+            client,
+            rez_source: None,
+        }
+    }
+
+    fn with_rez_source(mut self, rez_source: Option<vx_runtime::RezSourceInfo>) -> Self {
+        self.rez_source = rez_source;
+        self
     }
 
     /// Fetch a URL and return the response body as a JSON Value.
-    /// Adds GitHub token if available and the URL is a GitHub API endpoint.
-    /// Retries up to 3 times on transport errors, timeouts, rate limiting,
-    /// and transient server failures.
+    /// Supports local `file://` catalog indices and origin-scoped bearer authentication
+    /// for explicitly configured Rez artifact sources as well as GitHub API tokens.
     async fn fetch_json(&self, url: &str) -> anyhow::Result<serde_json::Value> {
+        if let Some(local_path) = vx_runtime::manifest_runtime::rez_source::file_url_to_path(url)? {
+            if self
+                .rez_source
+                .as_ref()
+                .is_some_and(|source| !source.explicit_versions_url)
+            {
+                return vx_runtime::manifest_runtime::rez_source::read_local_catalog_json(
+                    &local_path,
+                );
+            }
+            let content = std::fs::read_to_string(&local_path).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to read local catalog '{}': {e}",
+                    local_path.display()
+                )
+            })?;
+            return serde_json::from_str(&content).map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid JSON in local catalog '{}': {e}",
+                    local_path.display()
+                )
+            });
+        }
+
+        let auth_rules = self
+            .rez_source
+            .as_ref()
+            .map(|source| source.auth_rules())
+            .unwrap_or_default();
+
         let mut last_err = anyhow::anyhow!("No attempts made");
         for attempt in 0..3u32 {
             if attempt > 0 {
                 // Exponential backoff: 1s, 2s
                 tokio::time::sleep(std::time::Duration::from_secs(attempt as u64)).await;
                 debug!(
-                    "Retrying GitHub API request (attempt {}): {}",
+                    "Retrying version catalog request (attempt {}): {}",
                     attempt + 1,
                     url
                 );
             }
-            let mut req = self
-                .client
-                .get(url)
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28");
-            if url.contains("api.github.com")
-                && let Ok(token) =
-                    std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN"))
+            let mut req = self.client.get(url);
+            if url.contains("api.github.com") {
+                req = req
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28");
+            }
+            if let Some(token) =
+                vx_runtime::manifest_runtime::rez_source::resolve_bearer_token_for_url(
+                    url,
+                    &auth_rules,
+                )
             {
                 req = req.bearer_auth(token);
             }

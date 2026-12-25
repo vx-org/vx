@@ -31,15 +31,29 @@ pub fn make_fetch_versions_fn(
 > + Send
 + Sync
 + 'static {
+    make_fetch_versions_fn_with_source(name, content, None)
+}
+
+pub(super) fn make_fetch_versions_fn_with_source(
+    name: impl Into<String>,
+    content: impl Into<String>,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
+) -> impl Fn() -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = anyhow::Result<Vec<vx_runtime::VersionInfo>>> + Send>,
+> + Send
++ Sync
++ 'static {
     let name: Arc<str> = Arc::from(name.into());
     let content: Arc<str> = Arc::from(content.into());
     move || {
         let name = Arc::clone(&name);
         let content = Arc::clone(&content);
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*name, &*content)
                 .await
-                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?;
+                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?
+                .with_rez_source_opt(rez_source);
 
             let versions = provider
                 .fetch_versions()
@@ -57,15 +71,26 @@ pub fn make_download_url_fn(
     content: impl Into<String>,
 ) -> impl Fn(String, vx_runtime::Platform) -> StarlarkHookFuture<Option<String>> + Send + Sync + 'static
 {
+    make_download_url_fn_with_source(name, content, None)
+}
+
+pub(super) fn make_download_url_fn_with_source(
+    name: impl Into<String>,
+    content: impl Into<String>,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
+) -> impl Fn(String, vx_runtime::Platform) -> StarlarkHookFuture<Option<String>> + Send + Sync + 'static
+{
     let name: Arc<str> = Arc::from(name.into());
     let content: Arc<str> = Arc::from(content.into());
     move |version: String, platform: vx_runtime::Platform| {
         let name = Arc::clone(&name);
         let content = Arc::clone(&content);
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*name, &*content)
                 .await
-                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?;
+                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?
+                .with_rez_source_opt(rez_source);
 
             let platform_info = crate::context::PlatformInfo::from_runtime_platform(&platform);
             provider
@@ -80,15 +105,25 @@ pub fn make_download_descriptor_fn(
     name: impl Into<String>,
     content: impl Into<String>,
 ) -> vx_runtime::manifest_runtime::DownloadDescriptorFn {
+    make_download_descriptor_fn_with_source(name, content, None)
+}
+
+pub(super) fn make_download_descriptor_fn_with_source(
+    name: impl Into<String>,
+    content: impl Into<String>,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
+) -> vx_runtime::manifest_runtime::DownloadDescriptorFn {
     let name: Arc<str> = Arc::from(name.into());
     let content: Arc<str> = Arc::from(content.into());
     Arc::new(move |version, platform| {
         let name = Arc::clone(&name);
         let content = Arc::clone(&content);
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*name, &*content)
                 .await
-                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?;
+                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?
+                .with_rez_source_opt(rez_source);
             let platform_info = crate::context::PlatformInfo::from_runtime_platform(&platform);
             provider
                 .download_descriptor_for_runtime(&version, None, Some(&platform_info))
@@ -102,15 +137,25 @@ pub fn make_offline_rez_descriptor_fn(
     name: impl Into<String>,
     content: impl Into<String>,
 ) -> vx_runtime::manifest_runtime::DownloadDescriptorFn {
+    make_offline_rez_descriptor_fn_with_source(name, content, None)
+}
+
+pub(super) fn make_offline_rez_descriptor_fn_with_source(
+    name: impl Into<String>,
+    content: impl Into<String>,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
+) -> vx_runtime::manifest_runtime::DownloadDescriptorFn {
     let name: Arc<str> = Arc::from(name.into());
     let content: Arc<str> = Arc::from(content.into());
     Arc::new(move |version, platform| {
         let name = Arc::clone(&name);
         let content = Arc::clone(&content);
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*name, &*content)
                 .await
-                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?;
+                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?
+                .with_rez_source_opt(rez_source);
             let platform_info = crate::context::PlatformInfo::from_runtime_platform(&platform);
             provider
                 .offline_rez_descriptor_for_runtime(&version, None, Some(&platform_info))
@@ -131,15 +176,31 @@ pub fn make_install_layout_fn(
 > + Send
 + Sync
 + 'static {
+    make_install_layout_fn_with_source(name, content, None)
+}
+
+pub(super) fn make_install_layout_fn_with_source(
+    name: impl Into<String>,
+    content: impl Into<String>,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
+) -> impl Fn(
+    String,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = anyhow::Result<Option<serde_json::Value>>> + Send>,
+> + Send
++ Sync
++ 'static {
     let name: Arc<str> = Arc::from(name.into());
     let content: Arc<str> = Arc::from(content.into());
     move |version: String| {
         let name = Arc::clone(&name);
         let content = Arc::clone(&content);
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*name, &*content)
                 .await
-                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?;
+                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?
+                .with_rez_source_opt(rez_source);
 
             let layout = provider
                 .install_layout(&version)
@@ -169,15 +230,26 @@ pub fn make_rez_bundle_fn(
     content: Arc<str>,
     runtime_name: String,
 ) -> vx_runtime::RezBundleFn {
+    make_rez_bundle_fn_with_source(name, content, runtime_name, None)
+}
+
+pub(super) fn make_rez_bundle_fn_with_source(
+    name: Arc<str>,
+    content: Arc<str>,
+    runtime_name: String,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
+) -> vx_runtime::RezBundleFn {
     let runtime_name: Arc<str> = Arc::from(runtime_name);
     Arc::new(move |version: String| {
         let name = Arc::clone(&name);
         let content = Arc::clone(&content);
         let runtime_name = Arc::clone(&runtime_name);
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*name, &*content)
                 .await
-                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?;
+                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?
+                .with_rez_source_opt(rez_source);
 
             provider
                 .rez_bundle_for_runtime(&version, &runtime_name)
@@ -195,6 +267,7 @@ pub(super) fn make_fetch_versions_fn_owned(
     provider_name: Arc<str>,
     content: Arc<str>,
     runtime_name: String,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
 ) -> impl Fn() -> std::pin::Pin<
     Box<dyn std::future::Future<Output = anyhow::Result<Vec<vx_runtime::VersionInfo>>> + Send>,
 > + Send
@@ -204,12 +277,14 @@ pub(super) fn make_fetch_versions_fn_owned(
         let provider_name = Arc::clone(&provider_name);
         let content = Arc::clone(&content);
         let rt_name = runtime_name.clone();
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*provider_name, &*content)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to load {} provider.star: {e}", provider_name)
-                })?;
+                })?
+                .with_rez_source_opt(rez_source);
 
             let versions = provider
                 .fetch_versions_for_runtime(Some(&rt_name))
@@ -225,18 +300,21 @@ pub(super) fn make_download_url_fn_owned(
     provider_name: Arc<str>,
     content: Arc<str>,
     runtime_name: String,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
 ) -> impl Fn(String, vx_runtime::Platform) -> StarlarkHookFuture<Option<String>> + Send + Sync + 'static
 {
     move |version: String, platform: vx_runtime::Platform| {
         let provider_name = Arc::clone(&provider_name);
         let content = Arc::clone(&content);
         let rt_name = runtime_name.clone();
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*provider_name, &*content)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to load {} provider.star: {e}", provider_name)
-                })?;
+                })?
+                .with_rez_source_opt(rez_source);
 
             let platform_info = crate::context::PlatformInfo::from_runtime_platform(&platform);
             provider
@@ -251,18 +329,21 @@ pub(super) fn make_download_descriptor_fn_owned(
     provider_name: Arc<str>,
     content: Arc<str>,
     runtime_name: String,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
 ) -> vx_runtime::manifest_runtime::DownloadDescriptorFn {
     let runtime_name: Arc<str> = Arc::from(runtime_name);
     Arc::new(move |version, platform| {
         let provider_name = Arc::clone(&provider_name);
         let content = Arc::clone(&content);
         let runtime_name = Arc::clone(&runtime_name);
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*provider_name, &*content)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to load {} provider.star: {e}", provider_name)
-                })?;
+                })?
+                .with_rez_source_opt(rez_source);
             let platform_info = crate::context::PlatformInfo::from_runtime_platform(&platform);
             provider
                 .download_descriptor_for_runtime(
@@ -280,18 +361,21 @@ pub(super) fn make_offline_rez_descriptor_fn_owned(
     provider_name: Arc<str>,
     content: Arc<str>,
     runtime_name: String,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
 ) -> vx_runtime::manifest_runtime::DownloadDescriptorFn {
     let runtime_name: Arc<str> = Arc::from(runtime_name);
     Arc::new(move |version, platform| {
         let provider_name = Arc::clone(&provider_name);
         let content = Arc::clone(&content);
         let runtime_name = Arc::clone(&runtime_name);
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*provider_name, &*content)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to load {} provider.star: {e}", provider_name)
-                })?;
+                })?
+                .with_rez_source_opt(rez_source);
             let platform_info = crate::context::PlatformInfo::from_runtime_platform(&platform);
             provider
                 .offline_rez_descriptor_for_runtime(
@@ -311,6 +395,7 @@ pub(super) fn make_install_layout_fn_owned(
     provider_name: Arc<str>,
     content: Arc<str>,
     runtime_name: String,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
 ) -> impl Fn(
     String,
 ) -> std::pin::Pin<
@@ -322,12 +407,14 @@ pub(super) fn make_install_layout_fn_owned(
         let provider_name = Arc::clone(&provider_name);
         let content = Arc::clone(&content);
         let rt_name = runtime_name.clone();
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*provider_name, &*content)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to load {} provider.star: {e}", provider_name)
-                })?;
+                })?
+                .with_rez_source_opt(rez_source);
 
             let layout = provider
                 .install_layout_for_runtime(&version, Some(&rt_name))
@@ -354,6 +441,7 @@ pub(super) fn make_deps_fn_owned(
     provider_name: Arc<str>,
     content: Arc<str>,
     runtime_name: String,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
 ) -> impl Fn(
     String,
 ) -> std::pin::Pin<
@@ -367,12 +455,14 @@ pub(super) fn make_deps_fn_owned(
         let provider_name = Arc::clone(&provider_name);
         let content = Arc::clone(&content);
         let rt_name = runtime_name.clone();
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*provider_name, &*content)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to load {} provider.star: {e}", provider_name)
-                })?;
+                })?
+                .with_rez_source_opt(rez_source);
 
             let raw = provider
                 .deps_for_runtime(&version, Some(&rt_name))
@@ -510,16 +600,27 @@ pub fn make_version_info_fn_owned(
     content: Arc<str>,
     runtime_name: String,
 ) -> VersionInfoFn {
+    make_version_info_fn_with_source(provider_name, content, runtime_name, None)
+}
+
+pub(super) fn make_version_info_fn_with_source(
+    provider_name: Arc<str>,
+    content: Arc<str>,
+    runtime_name: String,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
+) -> VersionInfoFn {
     Arc::new(move |user_version: String| {
         let provider_name = Arc::clone(&provider_name);
         let content = Arc::clone(&content);
         let runtime_name = runtime_name.clone();
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*provider_name, &*content)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to load {} provider.star: {e}", provider_name)
-                })?;
+                })?
+                .with_rez_source_opt(rez_source);
 
             let starlark_result = provider.version_info(&user_version).await.map_err(|e| {
                 anyhow::anyhow!(
@@ -562,16 +663,19 @@ pub(super) fn make_post_extract_fn_owned(
     provider_name: Arc<str>,
     content: Arc<str>,
     _runtime_name: String,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
 ) -> PostExtractFn {
     Arc::new(move |version: String, install_dir: String| {
         let provider_name = Arc::clone(&provider_name);
         let content = Arc::clone(&content);
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*provider_name, &*content)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to load {} provider.star: {e}", provider_name)
-                })?;
+                })?
+                .with_rez_source_opt(rez_source);
 
             let install_path = Path::new(&install_dir);
             let actions = provider.post_extract(&version, install_path).await?;
@@ -674,15 +778,25 @@ pub fn make_execute_path_fn(
     name: impl Into<String>,
     content: impl Into<String>,
 ) -> ExecutePathClosure {
+    make_execute_path_fn_with_source(name, content, None)
+}
+
+pub(super) fn make_execute_path_fn_with_source(
+    name: impl Into<String>,
+    content: impl Into<String>,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
+) -> ExecutePathClosure {
     let name: Arc<str> = Arc::from(name.into());
     let content: Arc<str> = Arc::from(content.into());
     Box::new(move |version: String, _install_dir: String| {
         let name = Arc::clone(&name);
         let content = Arc::clone(&content);
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*name, &*content)
                 .await
-                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?;
+                .map_err(|e| anyhow::anyhow!("Failed to load {} provider.star: {e}", name))?
+                .with_rez_source_opt(rez_source);
 
             provider
                 .call_get_execute_path_relative(&version, None)
@@ -697,17 +811,20 @@ pub(super) fn make_execute_path_fn_owned(
     provider_name: Arc<str>,
     content: Arc<str>,
     runtime_name: String,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
 ) -> vx_runtime::ExecutePathFn {
     Arc::new(move |version: String, _install_dir: String| {
         let provider_name = Arc::clone(&provider_name);
         let content = Arc::clone(&content);
         let runtime_name = runtime_name.clone();
+        let rez_source = rez_source.clone();
         Box::pin(async move {
             let provider = StarlarkProvider::from_content(&*provider_name, &*content)
                 .await
                 .map_err(|e| {
                     anyhow::anyhow!("Failed to load {} provider.star: {e}", provider_name)
-                })?;
+                })?
+                .with_rez_source_opt(rez_source);
 
             provider
                 .call_get_execute_path_relative(&version, Some(&runtime_name))

@@ -3,7 +3,6 @@
 //! Implements the RFC-0037 path query interface: store_root(),
 //! get_execute_path(), and post_install().
 
-use crate::context::ProviderContext;
 use crate::engine::StarlarkEngine;
 use crate::error::{Error, Result};
 use tracing::debug;
@@ -17,9 +16,7 @@ impl StarlarkProvider {
     /// Returns the raw template string (e.g. `"{vx_home}/store/7zip"`),
     /// or `None` if the function is not defined.
     pub async fn call_store_root(&self) -> Result<Option<String>> {
-        let ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone());
+        let ctx = self.base_context();
 
         let engine = StarlarkEngine::new();
         let result = engine.call_function(
@@ -80,8 +77,13 @@ impl StarlarkProvider {
         };
 
         let declared = std::path::PathBuf::from(declared);
-        let install_dir = crate::context::PathManager::new(&self.meta.name, self.vx_home.clone())
-            .install_dir(version);
+        let store_name = self
+            .rez_source
+            .as_ref()
+            .map(|s| s.store_name.as_str())
+            .unwrap_or(&self.meta.name);
+        let install_dir =
+            crate::context::PathManager::new(store_name, self.vx_home.clone()).install_dir(version);
 
         Ok(Some(match declared.strip_prefix(&install_dir) {
             Ok(relative) => relative.to_path_buf(),
@@ -106,10 +108,7 @@ impl StarlarkProvider {
         version: &str,
         runtime_name: Option<&str>,
     ) -> Result<Option<String>> {
-        let mut ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let mut ctx = self.base_context().with_version(version);
         if let Some(runtime_name) = runtime_name {
             ctx = ctx.with_runtime_name(runtime_name);
         }
@@ -152,10 +151,7 @@ impl StarlarkProvider {
     /// ```
     /// This method returns only the `runtime` field of each entry.
     pub async fn call_deps(&self, version: &str) -> Result<Vec<String>> {
-        let ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let ctx = self.base_context().with_version(version);
 
         let engine = StarlarkEngine::new();
         let result = engine.call_function(
@@ -202,10 +198,7 @@ impl StarlarkProvider {
         version: &str,
         install_dir: &std::path::Path,
     ) -> Result<Vec<PostExtractAction>> {
-        let ctx = ProviderContext::new(&self.meta.name, self.vx_home.clone())
-            .with_description(&self.meta.description)
-            .with_sandbox(self.sandbox.clone())
-            .with_version(version);
+        let ctx = self.base_context().with_version(version);
 
         let engine = StarlarkEngine::new();
         let result = engine.call_function(

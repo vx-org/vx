@@ -10,12 +10,13 @@ use std::sync::Arc;
 use vx_star_metadata::StarMetadata;
 
 use super::bridge::{
-    make_deps_fn_owned, make_download_descriptor_fn, make_download_descriptor_fn_owned,
-    make_download_url_fn, make_download_url_fn_owned, make_execute_path_fn,
-    make_execute_path_fn_owned, make_fetch_versions_fn, make_fetch_versions_fn_owned,
-    make_install_layout_fn, make_install_layout_fn_owned, make_offline_rez_descriptor_fn,
-    make_offline_rez_descriptor_fn_owned, make_post_extract_fn_owned, make_rez_bundle_fn,
-    make_version_info_fn_owned,
+    make_deps_fn_owned, make_download_descriptor_fn_owned, make_download_descriptor_fn_with_source,
+    make_download_url_fn_owned, make_download_url_fn_with_source, make_execute_path_fn_owned,
+    make_execute_path_fn_with_source, make_fetch_versions_fn_owned,
+    make_fetch_versions_fn_with_source, make_install_layout_fn_owned,
+    make_install_layout_fn_with_source, make_offline_rez_descriptor_fn_owned,
+    make_offline_rez_descriptor_fn_with_source, make_post_extract_fn_owned,
+    make_rez_bundle_fn_with_source, make_version_info_fn_with_source,
 };
 
 use crate::context::ProviderContext;
@@ -36,6 +37,16 @@ use crate::engine::StarlarkEngine;
 pub fn create_provider(
     provider_name: impl Into<String>,
     content: impl Into<String>,
+) -> Arc<dyn vx_runtime::Provider> {
+    create_provider_with_rez_source(provider_name, content, None)
+}
+
+/// Create an `Arc<dyn Provider>` from embedded `provider.star` content with an
+/// optional explicit Rez bundle artifact source override.
+pub fn create_provider_with_rez_source(
+    provider_name: impl Into<String>,
+    content: impl Into<String>,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
 ) -> Arc<dyn vx_runtime::Provider> {
     struct StarOnlyProvider {
         name: String,
@@ -65,9 +76,119 @@ pub fn create_provider(
         .clone()
         .unwrap_or_else(|| format!("{} provider", provider_name));
 
-    let runtimes = build_runtimes(provider_name.clone(), content, None::<String>);
+    let runtimes =
+        build_runtimes_with_rez_source(provider_name.clone(), content, None::<String>, rez_source);
 
     Arc::new(StarOnlyProvider {
+        name: provider_name,
+        description,
+        runtimes,
+    })
+}
+
+/// Create a fail-closed provider when an explicit Rez source configuration is invalid
+/// (for example, embedded credentials in a URL). Unrelated CLI commands keep working,
+/// while any resolution, installation, lock, or execution of this provider fails clearly.
+pub fn create_invalid_source_provider(
+    provider_name: impl Into<String>,
+    content: impl Into<String>,
+    error_message: impl Into<String>,
+) -> Arc<dyn vx_runtime::Provider> {
+    use vx_runtime::{ManifestDrivenRuntime, ProviderSource};
+
+    struct InvalidSourceProvider {
+        name: String,
+        description: String,
+        runtimes: Vec<Arc<dyn vx_runtime::Runtime>>,
+    }
+
+    impl vx_runtime::Provider for InvalidSourceProvider {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn description(&self) -> &str {
+            &self.description
+        }
+
+        fn runtimes(&self) -> Vec<Arc<dyn vx_runtime::Runtime>> {
+            self.runtimes.clone()
+        }
+    }
+
+    let provider_name = provider_name.into();
+    let content = content.into();
+    let err: Arc<str> = Arc::from(error_message.into());
+    let meta = StarMetadata::parse(&content);
+    let description = meta
+        .description
+        .clone()
+        .unwrap_or_else(|| format!("{} provider", provider_name));
+    let invalid_store = format!("{provider_name}-rez-invalid");
+
+    let wire_fail_closed =
+        |mut rt: ManifestDrivenRuntime, err: Arc<str>| -> ManifestDrivenRuntime {
+            let e1 = Arc::clone(&err);
+            let e2 = Arc::clone(&err);
+            let e3 = Arc::clone(&err);
+            let e4 = Arc::clone(&err);
+            let e5 = Arc::clone(&err);
+            let e6 = Arc::clone(&err);
+            rt = rt
+                .with_store_name(invalid_store.clone())
+                .with_fetch_versions(move || {
+                    let msg = e1.to_string();
+                    Box::pin(async move { Err(anyhow::anyhow!("{msg}")) })
+                })
+                .with_download_url(move |_, _| {
+                    let msg = e2.to_string();
+                    Box::pin(async move { Err(anyhow::anyhow!("{msg}")) })
+                })
+                .with_download_descriptor_fn(Arc::new(move |_, _| {
+                    let msg = e3.to_string();
+                    Box::pin(async move { Err(anyhow::anyhow!("{msg}")) })
+                }))
+                .with_rez_integrity_descriptor_fn(Arc::new(move |_, _| {
+                    let msg = e4.to_string();
+                    Box::pin(async move { Err(anyhow::anyhow!("{msg}")) })
+                }))
+                .with_install_layout(move |_| {
+                    let msg = e5.to_string();
+                    Box::pin(async move { Err(anyhow::anyhow!("{msg}")) })
+                })
+                .with_rez_bundle_fn(Arc::new(move |_| {
+                    let msg = e6.to_string();
+                    Box::pin(async move { Err(anyhow::anyhow!("{msg}")) })
+                }));
+            rt
+        };
+
+    let runtimes: Vec<Arc<dyn vx_runtime::Runtime>> = if meta.runtimes.is_empty() {
+        let rt =
+            ManifestDrivenRuntime::new(&provider_name, &provider_name, ProviderSource::BuiltIn);
+        vec![Arc::new(wire_fail_closed(rt, Arc::clone(&err)))]
+    } else {
+        meta.runtimes
+            .iter()
+            .map(|rt_meta| {
+                let name = rt_meta
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| provider_name.clone());
+                let executable = rt_meta.executable.clone().unwrap_or_else(|| name.clone());
+                let mut rt =
+                    ManifestDrivenRuntime::new(name, &provider_name, ProviderSource::BuiltIn)
+                        .with_executable(executable)
+                        .with_aliases(rt_meta.aliases.clone());
+                if let Some(ref bundled) = rt_meta.bundled_with {
+                    rt = rt.with_bundled_with(bundled.clone());
+                }
+                Arc::new(wire_fail_closed(rt, Arc::clone(&err))) as Arc<dyn vx_runtime::Runtime>
+            })
+            .collect()
+    };
+
+    Arc::new(InvalidSourceProvider {
         name: provider_name,
         description,
         runtimes,
@@ -93,6 +214,17 @@ pub fn build_runtimes(
     provider_name: impl Into<String>,
     content: impl Into<String>,
     primary_name: Option<impl Into<String>>,
+) -> Vec<Arc<dyn vx_runtime::Runtime>> {
+    build_runtimes_with_rez_source(provider_name, content, primary_name, None)
+}
+
+/// Build a list of `ManifestDrivenRuntime` instances from a `provider.star` file
+/// with an optional explicit Rez bundle artifact source override.
+pub fn build_runtimes_with_rez_source(
+    provider_name: impl Into<String>,
+    content: impl Into<String>,
+    primary_name: Option<impl Into<String>>,
+    rez_source: Option<vx_runtime::RezSourceInfo>,
 ) -> Vec<Arc<dyn vx_runtime::Runtime>> {
     use vx_runtime::{Ecosystem, ManifestDrivenRuntime, ProviderSource};
 
@@ -129,48 +261,59 @@ pub fn build_runtimes(
         let mut rt =
             ManifestDrivenRuntime::new(&*provider_name, &*provider_name, ProviderSource::BuiltIn)
                 .with_ecosystem(ecosystem);
-        if let Some(ref pkg) = pip_package {
+        if let Some(ref source) = rez_source {
+            rt = rt.with_store_name(source.store_name.clone());
+        }
+        if let (Some(pkg), None) = (&pip_package, &rez_source) {
             rt = rt.with_pip_package(pkg.clone());
         } else {
             rt = rt
-                .with_fetch_versions(make_fetch_versions_fn(
+                .with_fetch_versions(make_fetch_versions_fn_with_source(
                     Arc::clone(&provider_name).to_string(),
                     Arc::clone(&content).to_string(),
+                    rez_source.clone(),
                 ))
-                .with_download_url(make_download_url_fn(
+                .with_download_url(make_download_url_fn_with_source(
                     Arc::clone(&provider_name).to_string(),
                     Arc::clone(&content).to_string(),
+                    rez_source.clone(),
                 ))
-                .with_download_descriptor_fn(make_download_descriptor_fn(
+                .with_download_descriptor_fn(make_download_descriptor_fn_with_source(
                     Arc::clone(&provider_name).to_string(),
                     Arc::clone(&content).to_string(),
+                    rez_source.clone(),
                 ))
-                .with_rez_integrity_descriptor_fn(make_offline_rez_descriptor_fn(
+                .with_rez_integrity_descriptor_fn(make_offline_rez_descriptor_fn_with_source(
                     Arc::clone(&provider_name).to_string(),
                     Arc::clone(&content).to_string(),
+                    rez_source.clone(),
                 ))
-                .with_install_layout(make_install_layout_fn(
+                .with_install_layout(make_install_layout_fn_with_source(
                     Arc::clone(&provider_name).to_string(),
                     Arc::clone(&content).to_string(),
+                    rez_source.clone(),
                 ))
-                .with_execute_path(Arc::from(make_execute_path_fn(
+                .with_execute_path(Arc::from(make_execute_path_fn_with_source(
                     Arc::clone(&provider_name).to_string(),
                     Arc::clone(&content).to_string(),
+                    rez_source.clone(),
                 )));
         }
         rt = rt.with_deps_fn(make_deps_fn_owned(
             Arc::clone(&provider_name),
             Arc::clone(&content),
             provider_name.to_string(),
+            rez_source.clone(),
         ));
 
         // Providers without an explicit runtimes list still expose the provider
         // name as their runtime. Keep the Rez bundle activation hook on this
         // compatibility path as well.
-        rt = rt.with_rez_bundle_fn(make_rez_bundle_fn(
+        rt = rt.with_rez_bundle_fn(make_rez_bundle_fn_with_source(
             Arc::clone(&provider_name),
             Arc::clone(&content),
             provider_name.to_string(),
+            rez_source,
         ));
 
         return vec![Arc::new(rt)];
@@ -200,6 +343,10 @@ pub fn build_runtimes(
                     .with_description(description)
                     .with_aliases(rt.aliases.clone())
                     .with_ecosystem(ecosystem);
+
+            if let Some(ref source) = rez_source {
+                runtime = runtime.with_store_name(source.store_name.clone());
+            }
 
             if !rt.command_prefix.is_empty() {
                 runtime = runtime.with_command_prefix(rt.command_prefix.clone());
@@ -236,7 +383,7 @@ pub fn build_runtimes(
                 runtime = runtime.with_shells(shells);
             }
 
-            if let Some(ref pkg) = pip_package {
+            if let (Some(pkg), None) = (&pip_package, &rez_source) {
                 runtime = runtime.with_pip_package(pkg.clone());
             } else {
                 let rt_name_owned = name.clone();
@@ -245,31 +392,37 @@ pub fn build_runtimes(
                         Arc::clone(&provider_name),
                         Arc::clone(&content),
                         rt_name_owned.clone(),
+                        rez_source.clone(),
                     ))
                     .with_download_url(make_download_url_fn_owned(
                         Arc::clone(&provider_name),
                         Arc::clone(&content),
                         rt_name_owned.clone(),
+                        rez_source.clone(),
                     ))
                     .with_download_descriptor_fn(make_download_descriptor_fn_owned(
                         Arc::clone(&provider_name),
                         Arc::clone(&content),
                         rt_name_owned.clone(),
+                        rez_source.clone(),
                     ))
                     .with_rez_integrity_descriptor_fn(make_offline_rez_descriptor_fn_owned(
                         Arc::clone(&provider_name),
                         Arc::clone(&content),
                         rt_name_owned.clone(),
+                        rez_source.clone(),
                     ))
                     .with_install_layout(make_install_layout_fn_owned(
                         Arc::clone(&provider_name),
                         Arc::clone(&content),
                         rt_name_owned.clone(),
+                        rez_source.clone(),
                     ))
                     .with_execute_path(make_execute_path_fn_owned(
                         Arc::clone(&provider_name),
                         Arc::clone(&content),
                         rt_name_owned,
+                        rez_source.clone(),
                     ));
             }
 
@@ -277,46 +430,50 @@ pub fn build_runtimes(
                 Arc::clone(&provider_name),
                 Arc::clone(&content),
                 name.clone(),
+                rez_source.clone(),
             ));
 
             // RFC 0040: Wire up version_info for toolchain-managed tools (e.g., Rust)
-            runtime = runtime.with_version_info(make_version_info_fn_owned(
+            runtime = runtime.with_version_info(make_version_info_fn_with_source(
                 Arc::clone(&provider_name),
                 Arc::clone(&content),
                 name.clone(),
+                rez_source.clone(),
             ));
 
             // Wire up post_extract hook for providers that need a post-install step
             // (e.g., Rust: downloads rustup-init, then must run it to install cargo/rustc).
             // Only primary (non-bundled) runtimes need to run post_extract; bundled
             // runtimes share the parent's install directory.
-            if rt.bundled_with.is_none() {
+            if rt.bundled_with.is_none() && rez_source.is_none() {
                 runtime = runtime.with_post_extract(make_post_extract_fn_owned(
                     Arc::clone(&provider_name),
                     Arc::clone(&content),
                     name.clone(),
+                    rez_source.clone(),
                 ));
             }
 
             // Providers that declare rez_bundle() opt into immutable Rez bundle
             // activation; the bridge returns None for everyone else.
-            runtime = runtime.with_rez_bundle_fn(make_rez_bundle_fn(
+            runtime = runtime.with_rez_bundle_fn(make_rez_bundle_fn_with_source(
                 Arc::clone(&provider_name),
                 Arc::clone(&content),
                 name.clone(),
+                rez_source.clone(),
             ));
 
-            // Wire up system_paths glob patterns (for tools like MSVC cl.exe that are
-            // not on PATH — used to locate the executable after system installation)
-            if !rt.system_paths.is_empty() {
-                runtime = runtime.with_system_paths(rt.system_paths.clone());
-            }
+            // Custom Rez bundle sources must never fall back to host system paths
+            // or system package managers.
+            if rez_source.is_none() {
+                if !rt.system_paths.is_empty() {
+                    runtime = runtime.with_system_paths(rt.system_paths.clone());
+                }
 
-            // Wire up system_install strategies (for tools like msvc, cmake, etc.
-            // that are installed via system package managers rather than direct download)
-            let strategies = parse_system_install_strategies(&provider_name, &content);
-            if !strategies.is_empty() {
-                runtime = runtime.with_install_strategies(strategies);
+                let strategies = parse_system_install_strategies(&provider_name, &content);
+                if !strategies.is_empty() {
+                    runtime = runtime.with_install_strategies(strategies);
+                }
             }
 
             Arc::new(runtime) as Arc<dyn vx_runtime::Runtime>

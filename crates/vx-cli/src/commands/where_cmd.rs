@@ -163,8 +163,47 @@ pub async fn handle(
     };
 
     // Filter to only paths that actually exist on disk
-    let locations: Vec<(std::path::PathBuf, ToolSource)> =
+    let mut locations: Vec<(std::path::PathBuf, ToolSource)> =
         locations.into_iter().filter(|(p, _)| p.exists()).collect();
+
+    let has_custom_rez_source =
+        crate::registry::active_rez_source_for_tool(&canonical_name).is_some();
+
+    // ── Step 2a: Runtime-level resolution (e.g. Rez bundle nested payload executables) ──
+    if locations.is_empty()
+        && let Some(runtime) = registry.get_runtime(&canonical_name)
+        && let Ok(ctx) = crate::registry::create_context()
+    {
+        if all {
+            if let Ok(versions) = runtime.installed_versions(&ctx).await {
+                for ver in versions {
+                    if ver != "system"
+                        && let Ok(Some(exe_path)) =
+                            runtime.get_executable_path_for_version(&ver, &ctx).await
+                        && exe_path.exists()
+                    {
+                        locations.push((exe_path, ToolSource::Vx));
+                    }
+                }
+            }
+        } else {
+            let target_ver = match resolved_version.clone() {
+                Some(v) => Some(v),
+                None => runtime
+                    .installed_versions(&ctx)
+                    .await
+                    .ok()
+                    .and_then(|v| v.into_iter().find(|ver| ver != "system")),
+            };
+            if let Some(ver) = target_ver
+                && let Ok(Some(exe_path)) =
+                    runtime.get_executable_path_for_version(&ver, &ctx).await
+                && exe_path.exists()
+            {
+                locations.push((exe_path, ToolSource::Vx));
+            }
+        }
+    }
 
     // ── Step 2b: system_paths fallback for system-only providers ─────────
     // For system providers (e.g. MSVC), get_execute_path() always returns None
@@ -172,7 +211,7 @@ pub async fn handle(
     // located via `runtimes[].system_paths` glob patterns in provider.star.
     // We try this BEFORE the explicit-version guard so that `vx where msvc@14.19::cl`
     // can still find cl.exe on the system even though there's no vx store entry.
-    let locations = if locations.is_empty() {
+    let locations = if locations.is_empty() && !has_custom_rez_source {
         let found = if let Some(path) = find_via_system_paths(&canonical_name).await? {
             // When exe_override is set and the found path is for a different executable,
             // try to find exe_override in the same directory.
@@ -263,6 +302,9 @@ pub async fn handle(
             "Version '{}' from config not found in vx store, not falling back to system",
             rv
         ));
+        (None, ToolSource::NotFound, vec![])
+    } else if has_custom_rez_source {
+        // Explicit custom Rez sources never fall back to global packages or system PATH
         (None, ToolSource::NotFound, vec![])
     } else {
         // Fallback chain: global packages → system PATH → system_paths

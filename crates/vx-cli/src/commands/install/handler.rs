@@ -328,7 +328,7 @@ async fn install_single(
                 .await?;
 
             // Invalidate exec path caches so stale entries are not used
-            invalidate_caches_for_runtime(tool_name, context);
+            invalidate_caches_for_runtime(runtime.store_name(), context);
 
             // Show installation path
             UI::detail(&format!("Installed to: {}", result.install_path.display()));
@@ -406,10 +406,30 @@ fn update_lockfile_if_exists(
         _ => vx_resolver::Ecosystem::Generic,
     };
 
-    // Create locked tool entry
-    let locked_tool = LockedTool::new(version, "vx install")
-        .with_resolved_from(resolved_from)
-        .with_ecosystem(resolver_ecosystem);
+    // Create locked tool entry, preserving active Rez source identity when present
+    let locked_tool =
+        if let Some(Ok(rez_source)) = crate::registry::active_rez_source_for_tool(tool_name) {
+            if let Some(existing) = lockfile.get_tool(tool_name)
+                && existing.version == version
+                && existing.source == rez_source.source_id
+                && existing.metadata.get("rez_source_id") == Some(&rez_source.identity_hash)
+            {
+                return;
+            }
+            let provider_name = crate::registry::provider_name_for_tool(tool_name);
+            let mut entry = LockedTool::new(version, rez_source.source_id.clone())
+                .with_resolved_from(resolved_from)
+                .with_ecosystem(resolver_ecosystem)
+                .with_metadata("rez_source_id", rez_source.identity_hash.clone());
+            if let Ok(release_tag) = rez_source.resolve_release_tag(&provider_name, version) {
+                entry = entry.with_metadata("rez_build", release_tag);
+            }
+            entry
+        } else {
+            LockedTool::new(version, "vx install")
+                .with_resolved_from(resolved_from)
+                .with_ecosystem(resolver_ecosystem)
+        };
 
     // Update lock file
     lockfile.lock_tool(tool_name, locked_tool);
@@ -440,12 +460,30 @@ fn get_download_url_from_lock(
     _requested_version: &str,
 ) -> Option<(String, String)> {
     let lock_path = find_lock_path()?;
+    let project_root = lock_path.parent()?;
 
     // Load lock file
     let lockfile = LockFile::load(&lock_path).ok()?;
 
     // Get locked tool
     let locked_tool = lockfile.get_tool(tool_name)?;
+
+    // Ensure lock entry matches the active Rez source configuration (never use stale lock URLs).
+    match crate::registry::active_rez_source_for_tool(tool_name) {
+        Some(Err(_)) => return None,
+        Some(Ok(source)) => {
+            if locked_tool.source != source.source_id
+                || locked_tool.metadata.get("rez_source_id") != Some(&source.identity_hash)
+            {
+                return None;
+            }
+        }
+        None => {
+            if locked_tool.metadata.contains_key("rez_source_id") {
+                return None;
+            }
+        }
+    }
 
     // Use locked version
     let locked_version = locked_tool.version.clone();
@@ -454,17 +492,25 @@ fn get_download_url_from_lock(
     let current_plat = current_platform_triple();
     let lock_plat = &lockfile.metadata.platform;
 
+    let expand_url = |raw: &str| -> Option<String> {
+        vx_runtime::manifest_runtime::rez_source::expand_portable_lock_url(raw, project_root).ok()
+    };
+
     // Try platform-specific URLs first (works cross-platform)
-    if let Some(url) = locked_tool.platform_urls.get(&current_plat) {
-        return Some((locked_version, url.clone()));
+    if let Some(url) = locked_tool.platform_urls.get(&current_plat)
+        && let Some(expanded) = expand_url(url)
+    {
+        return Some((locked_version, expanded));
     }
 
     // Only use the generic download_url if it was recorded on the same platform.
     // The download_url is platform-specific (e.g., a Windows .zip URL recorded on
     // Windows), so using it on Linux would download the wrong archive.
     if let Some(download_url) = &locked_tool.download_url {
-        if current_plat == *lock_plat {
-            return Some((locked_version, download_url.clone()));
+        if current_plat == *lock_plat
+            && let Some(expanded) = expand_url(download_url)
+        {
+            return Some((locked_version, expanded));
         }
         tracing::debug!(
             "Skipping lock file download URL for {} (lock platform: {}, current: {})",
