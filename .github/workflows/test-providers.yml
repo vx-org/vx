@@ -390,9 +390,9 @@ jobs:
   # Build for other platforms
   build-macos:
     name: Build (macOS)
-    runs-on: macos-latest
+    runs-on: macos-15
     needs: build-and-discover
-    if: needs.build-and-discover.outputs.has-macos == 'true'
+    if: needs.build-and-discover.outputs.has-macos == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos'))
     env:
       RUSTC_WRAPPER: sccache
       SCCACHE_DIR: ${{ github.workspace }}/.cache/sccache
@@ -502,9 +502,9 @@ jobs:
   # Test on macOS
   test-macos:
     name: Test macOS (${{ matrix.chunk }})
-    runs-on: macos-latest
+    runs-on: macos-15
     needs: [build-and-discover, build-macos]
-    if: needs.build-and-discover.outputs.has-macos == 'true'
+    if: needs.build-and-discover.outputs.has-macos == 'true' && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos'))
     timeout-minutes: 45
     env:
       VX_TEST_ROOT: ${{ github.workspace }}/.cache/vx-provider-macos
@@ -790,3 +790,4 @@ jobs:
 
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "✅**Provider workflow passed**" >> "$GITHUB_STEP_SUMMARY"
+

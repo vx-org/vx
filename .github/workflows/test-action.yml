@@ -253,16 +253,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            artifact: vx-linux
-            binary: target/release/vx
-          - os: windows-latest
-            artifact: vx-windows
-            binary: target/release/vx.exe
-          - os: macos-latest
-            artifact: vx-macos
-            binary: target/release/vx
+        include: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '[{"os":"ubuntu-latest","artifact":"vx-linux","binary":"target/release/vx"},{"os":"windows-latest","artifact":"vx-windows","binary":"target/release/vx.exe"},{"os":"macos-15","artifact":"vx-macos","binary":"target/release/vx"}]' || '[{"os":"ubuntu-latest","artifact":"vx-linux","binary":"target/release/vx"},{"os":"windows-latest","artifact":"vx-windows","binary":"target/release/vx.exe"}]') }}
 
     steps:
       - uses: actions/checkout@v7
@@ -293,7 +284,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '["ubuntu-latest","windows-latest","macos-15"]' || '["ubuntu-latest","windows-latest"]') }}
 
     steps:
       - uses: actions/checkout@v7
@@ -320,7 +311,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '["ubuntu-latest","windows-latest","macos-15"]' || '["ubuntu-latest","windows-latest"]') }}
 
     steps:
       - uses: actions/checkout@v7
@@ -353,16 +344,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            artifact: vx-linux
-            binary: ./bin/vx
-          - os: windows-latest
-            artifact: vx-windows
-            binary: ./bin/vx.exe
-          - os: macos-latest
-            artifact: vx-macos
-            binary: ./bin/vx
+        include: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '[{"os":"ubuntu-latest","artifact":"vx-linux","binary":"./bin/vx"},{"os":"windows-latest","artifact":"vx-windows","binary":"./bin/vx.exe"},{"os":"macos-15","artifact":"vx-macos","binary":"./bin/vx"}]' || '[{"os":"ubuntu-latest","artifact":"vx-linux","binary":"./bin/vx"},{"os":"windows-latest","artifact":"vx-windows","binary":"./bin/vx.exe"}]') }}
 
     steps:
       - uses: actions/checkout@v7
@@ -508,3 +490,4 @@ jobs:
 
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "✅**Setup action workflow passed**" >> "$GITHUB_STEP_SUMMARY"
+
