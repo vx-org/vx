@@ -69,8 +69,14 @@ mod which_boundary_tests {
             return;
         }
 
-        // cargo is typically in system PATH but not vx-managed
-        let output = run_vx(&["which", "cargo"]).unwrap();
+        // Isolate VX_HOME so earlier tests that install rust/cargo into the
+        // default store do not mask the system PATH fallback check.
+        let temp_dir = TempDir::new().unwrap();
+        let output = run_vx_with_env(
+            &["which", "cargo"],
+            &[("VX_HOME", temp_dir.path().to_str().unwrap())],
+        )
+        .unwrap();
 
         if output.status.success() {
             let stdout = stdout_str(&output);
@@ -81,7 +87,7 @@ mod which_boundary_tests {
                         || stdout.contains(".cargo")
                         || stdout.contains("\"system\"")
                         || stdout.contains("system"),
-                    "System tools should show (system) suffix or be in .cargo path"
+                    "System tools should show (system) suffix or be in .cargo path; got: {stdout}"
                 );
             }
         }
