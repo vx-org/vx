@@ -391,3 +391,93 @@ async fn custom_rez_source_bypasses_portable_store_root_execute_path_and_environ
         "custom Rez source must skip portable get_execute_path() hook"
     );
 }
+
+#[tokio::test]
+async fn provider_handle_versions_refresh_invalidates_custom_rez_source_cache_key() {
+    use vx_starlark::handle::{ProviderHandle, VersionFilter};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let release_dir = temp.path().join("python-3.7.9-refresh.1");
+    std::fs::create_dir_all(&release_dir).unwrap();
+    let index_path = release_dir.join("index.json");
+    std::fs::write(
+        &index_path,
+        serde_json::json!({
+            "schema_version": 1,
+            "bundles": [{"tool": "python", "version": "3.7.9"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let local_source = RezSourceInfo::resolve(
+        "python",
+        &temp.path().to_string_lossy(),
+        None,
+        Some("python-3.7.9-refresh.1"),
+        &BTreeMap::new(),
+        None,
+        None,
+        false,
+    )
+    .expect("resolve local file source");
+
+    let handle = ProviderHandle::from_content("python", PYTHON_PROVIDER_SOURCE)
+        .await
+        .expect("load python handle")
+        .with_rez_source(local_source)
+        .for_runtime("python");
+
+    let initial = handle
+        .versions(VersionFilter::default())
+        .await
+        .expect("initial version fetch");
+    assert_eq!(
+        initial
+            .iter()
+            .map(|v| v.version.as_str())
+            .collect::<Vec<_>>(),
+        vec!["3.7.9"]
+    );
+
+    // Update the catalog on disk; regular versions() should still serve the cached entry.
+    std::fs::write(
+        &index_path,
+        serde_json::json!({
+            "schema_version": 1,
+            "bundles": [
+                {"tool": "python", "version": "3.7.9"},
+                {"tool": "python", "version": "3.7.10"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let cached = handle
+        .versions(VersionFilter::default())
+        .await
+        .expect("cached version fetch");
+    assert_eq!(
+        cached
+            .iter()
+            .map(|v| v.version.as_str())
+            .collect::<Vec<_>>(),
+        vec!["3.7.9"],
+        "versions() should return cached custom Rez entry before refresh"
+    );
+
+    // versions_refresh() must invalidate the `#rez-<store_name>` cache key and pick up 3.7.10.
+    let refreshed = handle
+        .versions_refresh(VersionFilter::default())
+        .await
+        .expect("refreshed version fetch");
+    assert_eq!(
+        refreshed
+            .iter()
+            .map(|v| v.version.as_str())
+            .collect::<Vec<_>>(),
+        vec!["3.7.9", "3.7.10"],
+        "versions_refresh() must invalidate custom Rez source version cache keys"
+    );
+}

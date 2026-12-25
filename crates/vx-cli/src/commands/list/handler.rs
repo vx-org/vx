@@ -268,6 +268,11 @@ async fn list_tool_versions(
     let platform_supported = is_platform_supported(&runtime, &current_platform);
     let canonical_name = runtime.name();
     let bundled_with = runtime.metadata().get("bundled_with").cloned();
+    // Fail closed when an explicit custom Rez source for this tool (or its bundle parent) is invalid.
+    crate::registry::ensure_valid_rez_source(canonical_name)?;
+    if let Some(parent) = &bundled_with {
+        crate::registry::ensure_valid_rez_source(parent)?;
+    }
     let renderer = OutputRenderer::new(format);
 
     // ── RFC-0037: ProviderHandle is the single source of truth ───────────
@@ -410,6 +415,13 @@ async fn list_all_tools(
     show_all: bool,
     format: OutputFormat,
 ) -> Result<()> {
+    // Fail closed if any configured custom Rez source is invalid instead of listing default store entries.
+    for source in crate::registry::active_rez_sources().into_values() {
+        if let crate::registry::ActiveRezSource::Invalid(err) = source {
+            return Err(anyhow::anyhow!("{err}"));
+        }
+    }
+
     let current_platform = Platform::current();
     let supported_tools = registry.runtime_names();
 

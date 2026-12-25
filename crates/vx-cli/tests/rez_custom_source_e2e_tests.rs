@@ -1388,4 +1388,110 @@ go = "1.22.5"
         "conflicting token_env on same origin+prefix must fail closed:\n{}",
         combined_output(&out)
     );
+
+    let where_out = run_vx(&project, &vx_home, &["where", "go"], &HashMap::new(), &[]);
+    assert!(
+        !where_out.status.success()
+            && combined_output(&where_out).contains("Conflicting token_env"),
+        "vx where must fail closed on conflicting token_env:\n{}",
+        combined_output(&where_out)
+    );
+}
+
+#[test]
+fn invalid_custom_rez_source_fails_closed_for_where_list_and_remove_preserving_default_install() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let vx_home = temp.path().join("vx-home");
+    let clean_project = temp.path().join("clean-project");
+    let invalid_project = temp.path().join("invalid-project");
+    std::fs::create_dir_all(&clean_project).unwrap();
+    std::fs::create_dir_all(&invalid_project).unwrap();
+
+    // Pre-populate a default public python@3.7.9 install in VX_HOME/store/python/3.7.9.
+    let default_install_dir = vx_home.join("store/python/3.7.9");
+    let default_exe = if cfg!(windows) {
+        default_install_dir.join("python.exe")
+    } else {
+        default_install_dir.join("bin/python3")
+    };
+    std::fs::create_dir_all(default_exe.parent().unwrap()).unwrap();
+    std::fs::write(&default_exe, b"default-public-python-placeholder").unwrap();
+
+    // Sanity check: outside the invalid project, vx where & vx list see the default install.
+    let clean_where = run_vx(
+        &clean_project,
+        &vx_home,
+        &["where", "python"],
+        &HashMap::new(),
+        &[],
+    );
+    assert!(
+        clean_where.status.success(),
+        "clean project should locate default python install:\n{}",
+        combined_output(&clean_where)
+    );
+    let clean_list = run_vx(
+        &clean_project,
+        &vx_home,
+        &["list", "python"],
+        &HashMap::new(),
+        &[],
+    );
+    assert!(
+        clean_list.status.success() && combined_output(&clean_list).contains("3.7.9"),
+        "clean project should list default python install:\n{}",
+        combined_output(&clean_list)
+    );
+
+    let cases = [
+        (
+            r#"[tools.python]
+version = "3.7.9"
+source = "https://user:inline_secret@artifacts.example.com/rez"
+"#,
+            "userinfo",
+        ),
+        (
+            r#"[providers.python]
+source = "https://artifacts.example.com/rez"
+token_env = "ghp_rawSecretTokenExample12345"
+
+[tools]
+python = "3.7.9"
+"#,
+            "token_env",
+        ),
+    ];
+
+    for (config_toml, expected_err) in cases {
+        std::fs::write(invalid_project.join("vx.toml"), config_toml).unwrap();
+
+        for args in [
+            vec!["where", "python"],
+            vec!["list", "python"],
+            vec!["list", "--installed"],
+            vec!["uninstall", "python", "3.7.9"],
+            vec!["uninstall", "python@3.7.9"],
+        ] {
+            let out = run_vx(&invalid_project, &vx_home, &args, &HashMap::new(), &[]);
+            assert!(
+                !out.status.success(),
+                "command `vx {}` must fail closed on invalid custom Rez source:\n{}",
+                args.join(" "),
+                combined_output(&out)
+            );
+            assert!(
+                combined_output(&out).contains(expected_err),
+                "command `vx {}` must report `{expected_err}`:\n{}",
+                args.join(" "),
+                combined_output(&out)
+            );
+            assert!(
+                default_exe.is_file(),
+                "command `vx {}` must not delete default public install at {}",
+                args.join(" "),
+                default_exe.display()
+            );
+        }
+    }
 }

@@ -102,6 +102,10 @@ pub async fn handle(
         (runtime_part.to_string(), runtime_part.to_string())
     };
 
+    // Fail closed when an explicit custom Rez source for this tool is invalid
+    // before ProviderHandle lookup can fall back to the default public store.
+    crate::registry::ensure_valid_rez_source(&canonical_name)?;
+
     // ── Step 1: Resolve version using priority ────────────────────────────────
     // Priority: explicit@version > vx.lock > vx.toml > latest installed
     let explicit_version = version;
@@ -169,10 +173,17 @@ pub async fn handle(
     let has_custom_rez_source =
         crate::registry::active_rez_source_for_tool(&canonical_name).is_some();
 
+    // Fail closed on auth rule conflicts (e.g. conflicting token_env) when a custom Rez source is active.
+    let custom_ctx = if has_custom_rez_source {
+        Some(crate::registry::create_context()?)
+    } else {
+        None
+    };
+
     // ── Step 2a: Runtime-level resolution (e.g. Rez bundle nested payload executables) ──
     if locations.is_empty()
         && let Some(runtime) = registry.get_runtime(&canonical_name)
-        && let Ok(ctx) = crate::registry::create_context()
+        && let Some(ctx) = custom_ctx.or_else(|| crate::registry::create_context().ok())
     {
         if all {
             if let Ok(versions) = runtime.installed_versions(&ctx).await {

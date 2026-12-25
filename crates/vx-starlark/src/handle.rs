@@ -256,9 +256,8 @@ impl ProviderHandle {
     /// Invalidates the cache for this provider first, then fetches fresh versions.
     /// Useful for `vx versions --refresh <tool>`.
     pub async fn versions_refresh(&self, filter: VersionFilter) -> Result<Vec<VersionInfo>> {
-        // Invalidate cache for this provider
-        let cache = global_version_cache();
-        cache.invalidate(&self.name).await;
+        // Invalidate cache for this provider (including any active custom Rez source keys)
+        self.invalidate_version_cache().await;
         tracing::debug!(provider = %self.name, "Invalidated version cache for refresh");
 
         // Fetch fresh versions (will miss cache and re-fetch)
