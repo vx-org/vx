@@ -69,6 +69,11 @@ fn vx_bin() -> PathBuf {
     candidate
 }
 
+fn python_rez_target_supported() -> bool {
+    cfg!(target_arch = "x86_64")
+        && (cfg!(target_os = "windows") || cfg!(target_os = "macos") || cfg!(target_os = "linux"))
+}
+
 fn host_rez_target() -> (&'static str, &'static str, &'static str) {
     let rez_platform = if cfg!(target_os = "windows") {
         "windows"
@@ -419,9 +424,9 @@ fn combined_output(out: &Output) -> String {
 
 #[test]
 fn installs_and_isolates_two_builds_of_same_version_across_local_and_authenticated_http_sources() {
-    if cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") {
-        // Python provider Rez targets follow Windows/Linux/macOS x64 (+ macOS arm64 where declared);
-        // Linux arm64 is covered by ABI/arch rejection tests.
+    if !python_rez_target_supported() {
+        // Python provider Rez targets are x64-only (windows/x64, macos/x64, linux/x64);
+        // linux/arm64 and macos/arm64 rejections are verified in vx-starlark tests.
         return;
     }
     let (rez_platform, rez_arch, triple) = host_rez_target();
@@ -668,7 +673,7 @@ python = "3.7.9"
 
 #[test]
 fn lockfile_is_portable_across_clean_checkout_and_flags_source_drift() {
-    if cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") {
+    if !python_rez_target_supported() {
         return;
     }
     let (rez_platform, rez_arch, triple) = host_rez_target();
@@ -791,7 +796,7 @@ build = "python-3.7.9-portable.2"
 
 #[test]
 fn rejects_bad_digest_missing_variant_and_url_credentials_and_honors_source_removal() {
-    if cfg!(target_os = "linux") && cfg!(target_arch = "aarch64") {
+    if !python_rez_target_supported() {
         return;
     }
     let (rez_platform, rez_arch, triple) = host_rez_target();
@@ -1046,5 +1051,341 @@ source = "https://user:inline_secret@artifacts.example.com/rez"
             && String::from_utf8_lossy(&where_restored.stdout).contains("python-rez-"),
         "existing custom Rez install must remain intact:\n{}",
         combined_output(&where_restored)
+    );
+}
+
+#[test]
+fn same_relative_source_in_two_projects_isolates_shared_store() {
+    if !python_rez_target_supported() {
+        return;
+    }
+    let (rez_platform, rez_arch, triple) = host_rez_target();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let shared_vx_home = temp.path().join("vx-home");
+    std::fs::create_dir_all(&shared_vx_home).unwrap();
+
+    let project_a = temp.path().join("project-a");
+    let project_b = temp.path().join("project-b");
+    for (dir, marker) in [(&project_a, "alpha"), (&project_b, "beta")] {
+        write_synthetic_python_rez_release(
+            &dir.join("vendor/rez"),
+            "3.7.9",
+            "python-3.7.9-local",
+            marker,
+            rez_platform,
+            rez_arch,
+            triple,
+        );
+        std::fs::write(
+            dir.join("vx.toml"),
+            r#"[tools.python]
+version = "3.7.9"
+source = "./vendor/rez"
+build = "python-3.7.9-local"
+"#,
+        )
+        .unwrap();
+    }
+
+    let out_a = run_vx(
+        &project_a,
+        &shared_vx_home,
+        &["python", "--version"],
+        &HashMap::new(),
+        &[],
+    );
+    assert!(
+        out_a.status.success() && String::from_utf8_lossy(&out_a.stdout).contains("marker=alpha"),
+        "project A should activate alpha build:\n{}",
+        combined_output(&out_a)
+    );
+
+    let out_b = run_vx(
+        &project_b,
+        &shared_vx_home,
+        &["python", "--version"],
+        &HashMap::new(),
+        &[],
+    );
+    assert!(
+        out_b.status.success() && String::from_utf8_lossy(&out_b.stdout).contains("marker=beta"),
+        "project B should activate beta build:\n{}",
+        combined_output(&out_b)
+    );
+
+    // Re-running project A must still return alpha without being overwritten by project B.
+    let out_a_again = run_vx(
+        &project_a,
+        &shared_vx_home,
+        &["python", "--version"],
+        &HashMap::new(),
+        &[],
+    );
+    assert!(
+        out_a_again.status.success()
+            && String::from_utf8_lossy(&out_a_again.stdout).contains("marker=alpha"),
+        "project A must remain isolated after project B installs:\n{}",
+        combined_output(&out_a_again)
+    );
+
+    let store_entries: Vec<PathBuf> = std::fs::read_dir(shared_vx_home.join("store"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("python-rez-"))
+        })
+        .collect();
+    assert_eq!(
+        store_entries.len(),
+        2,
+        "identical relative paths in two projects must produce two distinct store dirs: {store_entries:?}"
+    );
+}
+
+#[test]
+fn invalid_custom_rez_source_fails_closed_in_dev_export_and_run() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let vx_home = temp.path().join("vx-home");
+    let project = temp.path().join("invalid-project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let script_cmd = if cfg!(windows) {
+        "python.cmd --version"
+    } else {
+        "python --version"
+    };
+    std::fs::write(
+        project.join("vx.toml"),
+        format!(
+            r#"[tools.python]
+version = "3.7.9"
+source = "https://user:inline_secret@artifacts.example.com/rez"
+
+[scripts]
+probe = "{script_cmd}"
+"#
+        ),
+    )
+    .unwrap();
+
+    let export_fmt = if cfg!(windows) { "powershell" } else { "shell" };
+    for args in [
+        vec!["dev", "--export", "--format", export_fmt],
+        vec!["dev", "--no-install", "-c", "python"],
+        vec!["run", "probe"],
+    ] {
+        let out = run_vx(&project, &vx_home, &args, &HashMap::new(), &[]);
+        assert!(
+            !out.status.success(),
+            "command `vx {}` must fail closed on invalid custom Rez source:\n{}",
+            args.join(" "),
+            combined_output(&out)
+        );
+        assert!(
+            combined_output(&out).contains("userinfo"),
+            "command `vx {}` must report credential rejection error:\n{}",
+            args.join(" "),
+            combined_output(&out)
+        );
+    }
+
+    // Raw token written into token_env must also fail closed across dev/export/run.
+    std::fs::write(
+        project.join("vx.toml"),
+        format!(
+            r#"[providers.python]
+source = "https://artifacts.example.com/rez"
+token_env = "ghp_rawSecretTokenExample12345"
+
+[tools]
+python = "3.7.9"
+
+[scripts]
+probe = "{script_cmd}"
+"#
+        ),
+    )
+    .unwrap();
+    let export_raw_token = run_vx(
+        &project,
+        &vx_home,
+        &["dev", "--export", "--format", export_fmt],
+        &HashMap::new(),
+        &[],
+    );
+    assert!(
+        !export_raw_token.status.success()
+            && combined_output(&export_raw_token).contains("token_env"),
+        "vx dev --export must reject raw token in token_env:\n{}",
+        combined_output(&export_raw_token)
+    );
+}
+
+#[test]
+fn generic_non_python_provider_activates_custom_rez_bundle_without_portable_env_leak() {
+    let (rez_platform, rez_arch, triple) = host_rez_target();
+    let temp = tempfile::tempdir().expect("tempdir");
+    let vx_home = temp.path().join("vx-home");
+    let project = temp.path().join("go-project");
+    let release_dir = project.join("vendor/rez/go-1.22.5-custom.1");
+    std::fs::create_dir_all(&release_dir).unwrap();
+
+    let mut tar_builder = tar::Builder::new(Vec::new());
+    append_tar_file(
+        &mut tar_builder,
+        &format!("platform/{rez_platform}/package.py"),
+        format!("name = \"platform\"\nversion = \"{rez_platform}\"\n").as_bytes(),
+        0o644,
+    );
+    append_tar_file(
+        &mut tar_builder,
+        &format!("arch/{rez_arch}/package.py"),
+        format!("name = \"arch\"\nversion = \"{rez_arch}\"\n").as_bytes(),
+        0o644,
+    );
+    let go_pkg = format!(
+        r#"name = "go"
+version = "1.22.5"
+
+variants = [
+    ["platform-{rez_platform}", "arch-{rez_arch}"],
+]
+
+def commands():
+    env.PATH.prepend("{{root}}/payload/bin")
+    env.VX_REZ_GO_MARKER = "custom-go-1"
+"#
+    );
+    append_tar_file(
+        &mut tar_builder,
+        "go/1.22.5/package.py",
+        go_pkg.as_bytes(),
+        0o644,
+    );
+    let variant_prefix = format!("go/1.22.5/platform-{rez_platform}/arch-{rez_arch}");
+    if cfg!(windows) {
+        append_tar_file(
+            &mut tar_builder,
+            &format!("{variant_prefix}/payload/bin/go.cmd"),
+            b"@echo off\r\necho go version go1.22.5 [marker=%VX_REZ_GO_MARKER%]\r\n",
+            0o755,
+        );
+    } else {
+        append_tar_file(
+            &mut tar_builder,
+            &format!("{variant_prefix}/payload/bin/go"),
+            b"#!/bin/sh\necho \"go version go1.22.5 [marker=${VX_REZ_GO_MARKER}]\"\n",
+            0o755,
+        );
+    }
+    let zst_bytes = wrap_tar_in_zstd_raw_frame(&tar_builder.into_inner().unwrap());
+    let digest = sha256_hex(&zst_bytes);
+    let asset_name = format!("go-1.22.5-{triple}.rez.tar.zst");
+    std::fs::write(release_dir.join(&asset_name), &zst_bytes).unwrap();
+    std::fs::write(
+        release_dir.join(format!("{asset_name}.sha256")),
+        format!("{digest}  {asset_name}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        release_dir.join("index.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "release_tag": "go-1.22.5-custom.1",
+            "bundles": [{
+                "tool": "go",
+                "version": "1.22.5",
+                "platform": rez_platform,
+                "arch": rez_arch,
+                "triple": triple,
+                "bundle_schema_version": 1,
+                "package_root": "go/1.22.5",
+                "asset_name": asset_name,
+                "sha256": digest,
+                "size": zst_bytes.len(),
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    std::fs::write(
+        project.join("vx.toml"),
+        r#"[tools.go]
+version = "1.22.5"
+source = "./vendor/rez"
+build = "go-1.22.5-custom.1"
+"#,
+    )
+    .unwrap();
+
+    let go_out = run_vx(&project, &vx_home, &["go", "version"], &HashMap::new(), &[]);
+    assert!(
+        go_out.status.success()
+            && String::from_utf8_lossy(&go_out.stdout)
+                .contains("go version go1.22.5 [marker=custom-go-1]"),
+        "generic go custom Rez bundle should activate cleanly:\n{}",
+        combined_output(&go_out)
+    );
+
+    let export_fmt = if cfg!(windows) { "powershell" } else { "shell" };
+    let export_out = run_vx(
+        &project,
+        &vx_home,
+        &["dev", "--export", "--format", export_fmt],
+        &HashMap::new(),
+        &[],
+    );
+    assert!(
+        export_out.status.success(),
+        "vx dev --export should succeed for custom go Rez bundle:\n{}",
+        combined_output(&export_out)
+    );
+    let export_stdout = String::from_utf8_lossy(&export_out.stdout);
+    assert!(
+        export_stdout.contains("VX_REZ_GO_MARKER") && export_stdout.contains("custom-go-1"),
+        "vx dev --export should include Rez package.py env vars:\n{export_stdout}"
+    );
+    assert!(
+        !export_stdout.contains("GOROOT"),
+        "custom Rez go bundle must not emit portable GOROOT pointing at Rez repo root:\n{export_stdout}"
+    );
+}
+
+#[test]
+fn conflicting_token_env_on_same_origin_fails_closed() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let vx_home = temp.path().join("vx-home");
+    let project = temp.path().join("conflict-project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("vx.toml"),
+        r#"[providers.go]
+source = "https://artifacts.example.com/shared"
+token_env = "VX_CONFLICT_TOKEN_A"
+
+[providers.python]
+source = "https://artifacts.example.com/shared"
+token_env = "VX_CONFLICT_TOKEN_B"
+
+[tools]
+go = "1.22.5"
+"#,
+    )
+    .unwrap();
+
+    let out = run_vx(
+        &project,
+        &vx_home,
+        &["dev", "--export", "--format", "shell"],
+        &HashMap::new(),
+        &[],
+    );
+    assert!(
+        !out.status.success() && combined_output(&out).contains("Conflicting token_env"),
+        "conflicting token_env on same origin+prefix must fail closed:\n{}",
+        combined_output(&out)
     );
 }

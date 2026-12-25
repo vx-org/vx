@@ -62,8 +62,11 @@ pub struct RezSourceInfo {
     /// Optional environment variable name supplying a bearer token for `base_url`'s origin.
     pub token_env: Option<String>,
     /// Deterministic 16-character SHA-256 hex digest of `(provider, source_id, build, release_tags)`.
+    /// Kept portable across machines for `vx.lock`.
     pub identity_hash: String,
-    /// Isolated store directory name (`<provider>-rez-<identity_hash>`).
+    /// Isolated store directory name (`<provider>-rez-<hash>`).
+    /// For project-relative local sources, `<hash>` also incorporates the canonical
+    /// `base_url` so two projects using `./vendor/rez` on the same host never collide.
     pub store_name: String,
 }
 
@@ -72,6 +75,9 @@ pub struct RezSourceInfo {
 pub struct SourceAuthRule {
     /// Normalized `scheme://host[:port]` origin (lowercased).
     pub origin: String,
+    /// Optional normalized URL path prefix (without trailing `/`) scoping this rule
+    /// when multiple providers share the same origin.
+    pub path_prefix: Option<String>,
     /// Optional environment variable name overriding the default `VX_SOURCE_TOKEN`.
     pub token_env: Option<String>,
 }
@@ -165,7 +171,15 @@ impl RezSourceInfo {
         );
         let full_digest = vx_cache::DownloadCache::cache_key(&identity_payload);
         let identity_hash = full_digest[..16].to_string();
-        let store_name = format!("{provider_trimmed}-rez-{identity_hash}");
+        let is_project_relative =
+            source_id.starts_with("file:") && !source_id.starts_with("file://");
+        let store_hash = if is_project_relative {
+            let store_payload = format!("{identity_payload}\nbase_url={base_url}");
+            vx_cache::DownloadCache::cache_key(&store_payload)[..16].to_string()
+        } else {
+            identity_hash.clone()
+        };
+        let store_name = format!("{provider_trimmed}-rez-{store_hash}");
 
         Ok(Self {
             source_id,
@@ -223,21 +237,31 @@ impl RezSourceInfo {
     pub fn auth_rule(&self) -> Option<SourceAuthRule> {
         url_origin(&self.base_url).map(|origin| SourceAuthRule {
             origin,
+            path_prefix: url_auth_prefix(&self.base_url),
             token_env: self.token_env.clone(),
         })
     }
 
     /// Build origin-scoped authentication rules covering both `base_url` and `versions_url`.
     pub fn auth_rules(&self) -> Vec<SourceAuthRule> {
-        let mut rules = Vec::new();
+        let mut rules: Vec<SourceAuthRule> = Vec::new();
         for url in [&self.base_url, &self.versions_url] {
-            if let Some(origin) = url_origin(url)
-                && !rules.iter().any(|r: &SourceAuthRule| r.origin == origin)
-            {
-                rules.push(SourceAuthRule {
-                    origin,
-                    token_env: self.token_env.clone(),
+            if let Some(origin) = url_origin(url) {
+                let path_prefix = url_auth_prefix(url);
+                let covered_by_existing = rules.iter().any(|r| {
+                    r.origin == origin
+                        && prefix_matches(
+                            path_prefix.as_deref().unwrap_or("/"),
+                            r.path_prefix.as_deref(),
+                        )
                 });
+                if !covered_by_existing {
+                    rules.push(SourceAuthRule {
+                        origin,
+                        path_prefix,
+                        token_env: self.token_env.clone(),
+                    });
+                }
             }
         }
         rules
@@ -490,6 +514,57 @@ pub fn url_origin(url: &str) -> Option<String> {
     ))
 }
 
+/// Extract the normalized URL path (leading `/`, no query or fragment).
+fn url_path(url: &str) -> Option<String> {
+    let (_, rest) = url.trim().split_once("://")?;
+    let without_fragment = rest.split('#').next().unwrap_or(rest);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    match without_query.split_once('/') {
+        Some((_, raw_path)) => Some(format!("/{}", raw_path.trim_start_matches('/'))),
+        None => Some("/".to_string()),
+    }
+}
+
+/// Extract a directory-style URL path prefix for scoped auth rule matching.
+///
+/// Catalog file URLs ending in `.json` map to their parent directory so both
+/// `.../team-a/index.json` and `.../team-a/build/asset.tar.zst` share `/team-a`.
+fn url_auth_prefix(url: &str) -> Option<String> {
+    let path = url_path(url)?;
+    let trimmed = path.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let dir_path = if trimmed.ends_with(".json") {
+        match trimmed.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => "",
+        }
+    } else {
+        trimmed
+    };
+    if dir_path.is_empty() {
+        return None;
+    }
+    Some(format!("/{dir_path}"))
+}
+
+fn prefix_matches(candidate_path: &str, prefix: Option<&str>) -> bool {
+    let Some(prefix) = prefix.filter(|p| !p.is_empty() && *p != "/") else {
+        return true;
+    };
+    let norm_prefix = prefix.trim_end_matches('/');
+    if candidate_path == norm_prefix {
+        return true;
+    }
+    candidate_path
+        .strip_prefix(norm_prefix)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Return true if `url` belongs to one of the explicitly configured custom source origins.
 pub fn is_custom_source_origin(url: &str, rules: &[SourceAuthRule]) -> bool {
     let Some(origin) = url_origin(url) else {
@@ -501,9 +576,44 @@ pub fn is_custom_source_origin(url: &str, rules: &[SourceAuthRule]) -> bool {
 /// Resolve an optional bearer token for `url` using user credential storage and origin-scoped rules.
 pub fn resolve_bearer_token_for_url(url: &str, rules: &[SourceAuthRule]) -> Option<String> {
     let origin = url_origin(url)?;
+    let candidate_path = url_path(url).unwrap_or_else(|| "/".to_string());
 
-    if let Some(rule) = rules.iter().find(|r| r.origin == origin) {
-        if let Some(ref env_var) = rule.token_env {
+    let mut best_len: Option<usize> = None;
+    let mut best_rules: Vec<&SourceAuthRule> = Vec::new();
+    for rule in rules {
+        if rule.origin != origin || !prefix_matches(&candidate_path, rule.path_prefix.as_deref()) {
+            continue;
+        }
+        let len = rule
+            .path_prefix
+            .as_deref()
+            .map(|p| p.trim_end_matches('/').len())
+            .unwrap_or(0);
+        match best_len {
+            None => {
+                best_len = Some(len);
+                best_rules.push(rule);
+            }
+            Some(current) if len > current => {
+                best_len = Some(len);
+                best_rules.clear();
+                best_rules.push(rule);
+            }
+            Some(current) if len == current => {
+                best_rules.push(rule);
+            }
+            Some(_) => {}
+        }
+    }
+
+    if let Some(first) = best_rules.first() {
+        let has_conflict = best_rules
+            .iter()
+            .any(|other| other.token_env != first.token_env);
+        if has_conflict {
+            return None;
+        }
+        if let Some(ref env_var) = first.token_env {
             if let Some(token) = read_non_empty_env(env_var) {
                 return Some(token);
             }

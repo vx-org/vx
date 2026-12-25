@@ -12,6 +12,7 @@ use vx_starlark::context::PlatformInfo;
 use vx_starlark::{ProviderContext, StarlarkEngine, StarlarkProvider};
 
 const PYTHON_PROVIDER_SOURCE: &str = include_str!("../../vx-providers/python/provider.star");
+const GO_PROVIDER_SOURCE: &str = include_str!("../../vx-providers/go/provider.star");
 const RIPGREP_PROVIDER_SOURCE: &str = include_str!("../../vx-providers/ripgrep/provider.star");
 
 fn windows_x64() -> PlatformInfo {
@@ -155,6 +156,7 @@ async fn custom_rez_source_works_generically_for_non_python_providers_without_pr
 #[case("linux", "x64", "x86_64-unknown-linux-musl", "musl")]
 #[case("windows", "x64", "x86_64-pc-windows-gnu", "MSVC ABI")]
 #[case("linux", "arm64", "aarch64-unknown-linux-gnu", "linux/arm64")]
+#[case("macos", "arm64", "aarch64-apple-darwin", "macos/arm64")]
 #[tokio::test]
 async fn custom_python_rez_source_rejects_unsupported_abi_or_arch_without_public_fallback(
     #[case] os: &str,
@@ -339,4 +341,53 @@ async fn custom_rez_source_fetches_versions_from_local_file_repo_and_authenticat
         std::env::remove_var(token_var);
     }
     server.join().expect("server thread finishes");
+}
+
+#[tokio::test]
+async fn custom_rez_source_bypasses_portable_store_root_execute_path_and_environment_hooks_for_go()
+{
+    let rez_source = RezSourceInfo::resolve(
+        "go",
+        "https://artifacts.example.com/rez-go",
+        None,
+        Some("go-1.22.5-studio.1"),
+        &BTreeMap::new(),
+        None,
+        None,
+        true,
+    )
+    .expect("resolve custom go source");
+
+    let provider = StarlarkProvider::from_content("go", GO_PROVIDER_SOURCE)
+        .await
+        .expect("load go provider")
+        .with_rez_source(rez_source.clone());
+
+    let store_root = provider
+        .call_store_root()
+        .await
+        .expect("store_root evaluates")
+        .expect("store_root present");
+    assert!(
+        store_root.ends_with(&format!("/store/{}", rez_source.store_name)),
+        "generic provider store_root must isolate under custom Rez store_name, got: {store_root}"
+    );
+
+    let env_ops = provider
+        .prepare_environment("1.22.5")
+        .await
+        .expect("prepare_environment evaluates");
+    assert!(
+        env_ops.is_empty(),
+        "custom Rez source must skip portable environment() hooks (e.g. GOROOT), got: {env_ops:?}"
+    );
+
+    let exec_path = provider
+        .call_get_execute_path("1.22.5")
+        .await
+        .expect("get_execute_path evaluates");
+    assert_eq!(
+        exec_path, None,
+        "custom Rez source must skip portable get_execute_path() hook"
+    );
 }

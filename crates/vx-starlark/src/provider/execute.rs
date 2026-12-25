@@ -118,6 +118,12 @@ impl StarlarkProvider {
         ctx: &ProviderContext,
         version: &str,
     ) -> Result<Vec<EnvOp>> {
+        if ctx.rez_source.is_some() {
+            // Custom Rez bundles supply their own environment via package.py activation;
+            // skip portable environment() hooks so vars like GOROOT/JAVA_HOME never point
+            // at the Rez repository root.
+            return Ok(vec![]);
+        }
         let engine = StarlarkEngine::new();
 
         // Try 'environment' first — this is the canonical name used in all provider.star files.

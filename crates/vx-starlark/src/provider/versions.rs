@@ -83,7 +83,7 @@ impl StarlarkProvider {
             _ => provider_name.clone(),
         };
         if let Some(ref source) = ctx.rez_source {
-            cache_key = format!("{cache_key}#rez-{}", source.identity_hash);
+            cache_key = format!("{cache_key}#rez-{}", source.store_name);
         }
         if result
             .as_ref()

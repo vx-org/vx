@@ -234,6 +234,7 @@ async fn build_dev_environment(
 
     // Seed the queue with tools declared in vx.toml
     for (tool_name, version) in &config.tools {
+        crate::registry::ensure_valid_rez_source(tool_name)?;
         queue.push_back((tool_name.clone(), version.clone(), true));
     }
 
@@ -244,6 +245,7 @@ async fn build_dev_environment(
             continue;
         }
         visited.insert(tool_name.clone());
+        crate::registry::ensure_valid_rez_source(&tool_name)?;
 
         // Look up the ProviderHandle for this tool
         if let Some(handle) = reg.get(&tool_name) {
@@ -414,7 +416,7 @@ async fn build_dev_environment(
     // Build RuntimeSpecs for all resolved tools (direct + transitive deps)
     let mut tool_specs = Vec::new();
     for (tool_name, version) in &resolved_order {
-        tool_specs.push(build_runtime_spec(&registry, &context, tool_name, version).await);
+        tool_specs.push(build_runtime_spec(&registry, &context, tool_name, version).await?);
     }
 
     let bundles = installed_rez_bundles(&registry, &context, &tool_specs).await?;
@@ -547,7 +549,8 @@ pub fn build_script_environment(config: &ConfigView) -> Result<HashMap<String, S
         ensure_starlark_handles().await;
         let mut specs = Vec::with_capacity(config.tools.len());
         for (name, version) in &config.tools {
-            specs.push(build_runtime_spec(&registry, &context, name, version).await);
+            crate::registry::ensure_valid_rez_source(name)?;
+            specs.push(build_runtime_spec(&registry, &context, name, version).await?);
         }
         let bundles = installed_rez_bundles(&registry, &context, &specs).await?;
         let mut builder = ToolEnvironment::new()

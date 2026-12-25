@@ -273,14 +273,11 @@ impl ProviderHandle {
         cache.invalidate(&self.name).await;
         if let Some(source) = self.star.rez_source() {
             cache
-                .invalidate(&format!("{}#rez-{}", self.name, source.identity_hash))
+                .invalidate(&format!("{}#rez-{}", self.name, source.store_name))
                 .await;
             if let Some(ref rt) = self.runtime_name {
                 cache
-                    .invalidate(&format!(
-                        "{}/{}#rez-{}",
-                        self.name, rt, source.identity_hash
-                    ))
+                    .invalidate(&format!("{}/{}#rez-{}", self.name, rt, source.store_name))
                     .await;
             }
         }

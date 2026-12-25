@@ -16,6 +16,13 @@ impl StarlarkProvider {
     /// Returns the raw template string (e.g. `"{vx_home}/store/7zip"`),
     /// or `None` if the function is not defined.
     pub async fn call_store_root(&self) -> Result<Option<String>> {
+        if let Some(ref source) = self.rez_source {
+            return Ok(Some(format!(
+                "{}/store/{}",
+                self.vx_home.to_string_lossy().trim_end_matches(['/', '\\']),
+                source.store_name
+            )));
+        }
         let ctx = self.base_context();
 
         let engine = StarlarkEngine::new();
@@ -108,6 +115,11 @@ impl StarlarkProvider {
         version: &str,
         runtime_name: Option<&str>,
     ) -> Result<Option<String>> {
+        if self.rez_source.is_some() {
+            // Custom Rez bundles resolve executables through package activation rather
+            // than the portable provider's get_execute_path() layout.
+            return Ok(None);
+        }
         let mut ctx = self.base_context().with_version(version);
         if let Some(runtime_name) = runtime_name {
             ctx = ctx.with_runtime_name(runtime_name);

@@ -235,6 +235,7 @@ fn bearer_token_is_scoped_strictly_to_configured_origin() {
 
     let rules = vec![SourceAuthRule {
         origin: url_origin("https://private.artifacts.example.com:8443/rez").unwrap(),
+        path_prefix: Some("/rez".to_string()),
         token_env: Some(env_key.to_string()),
     }];
 
@@ -301,4 +302,141 @@ fn local_catalog_aggregates_per_release_subdirectory_indices() {
         .filter_map(|b| b["version"].as_str())
         .collect();
     assert_eq!(versions, vec!["3.11.9", "3.7.9"]);
+}
+
+#[test]
+fn same_relative_source_across_distinct_projects_keeps_portable_identity_and_isolates_store_name() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let project_a = temp.path().join("project-a");
+    let project_b = temp.path().join("project-b");
+    std::fs::create_dir_all(project_a.join("vendor/rez")).unwrap();
+    std::fs::create_dir_all(project_b.join("vendor/rez")).unwrap();
+
+    for build in [Some("python-3.7.9-local"), None] {
+        let info_a = RezSourceInfo::resolve(
+            "python",
+            "./vendor/rez",
+            None,
+            build,
+            &BTreeMap::new(),
+            None,
+            Some(&project_a),
+            true,
+        )
+        .expect("project A resolves");
+        let info_b = RezSourceInfo::resolve(
+            "python",
+            "./vendor/rez",
+            None,
+            build,
+            &BTreeMap::new(),
+            None,
+            Some(&project_b),
+            true,
+        )
+        .expect("project B resolves");
+
+        assert_eq!(info_a.source_id, "file:./vendor/rez");
+        assert_eq!(info_a.source_id, info_b.source_id);
+        assert_eq!(
+            info_a.identity_hash, info_b.identity_hash,
+            "portable lock identity must remain identical across checkouts"
+        );
+        assert_ne!(
+            info_a.base_url, info_b.base_url,
+            "concrete base_url must anchor at each project directory"
+        );
+        assert_ne!(
+            info_a.store_name, info_b.store_name,
+            "local store directories must not collide for identical relative paths"
+        );
+    }
+
+    let info_a_again = RezSourceInfo::resolve(
+        "python",
+        "./vendor/rez",
+        None,
+        Some("python-3.7.9-local"),
+        &BTreeMap::new(),
+        None,
+        Some(&project_a),
+        true,
+    )
+    .expect("project A re-resolves");
+    let info_a_first = RezSourceInfo::resolve(
+        "python",
+        "./vendor/rez",
+        None,
+        Some("python-3.7.9-local"),
+        &BTreeMap::new(),
+        None,
+        Some(&project_a),
+        true,
+    )
+    .expect("project A resolves");
+    assert_eq!(info_a_first.store_name, info_a_again.store_name);
+}
+
+#[test]
+fn path_prefix_auth_rules_disambiguate_same_origin_and_respect_segment_boundaries() {
+    let key_a = "VX_TEST_PREFIX_TOKEN_A";
+    let key_b = "VX_TEST_PREFIX_TOKEN_B";
+    // SAFETY: test-unique environment variables not shared with other tests.
+    unsafe {
+        std::env::set_var(key_a, "token-for-team-a");
+        std::env::set_var(key_b, "token-for-team-b");
+    }
+
+    let src_a = RezSourceInfo::resolve(
+        "python",
+        "https://artifacts.example.com/team-a",
+        None,
+        Some("python-3.7.9-a"),
+        &BTreeMap::new(),
+        Some(key_a),
+        None,
+        true,
+    )
+    .unwrap();
+    let src_b = RezSourceInfo::resolve(
+        "go",
+        "https://artifacts.example.com/team-b",
+        None,
+        Some("go-1.22.0-b"),
+        &BTreeMap::new(),
+        Some(key_b),
+        None,
+        true,
+    )
+    .unwrap();
+
+    let mut rules = src_a.auth_rules();
+    rules.extend(src_b.auth_rules());
+
+    assert_eq!(
+        resolve_bearer_token_for_url(
+            "https://artifacts.example.com/team-a/python-3.7.9-a/index.json",
+            &rules,
+        )
+        .as_deref(),
+        Some("token-for-team-a")
+    );
+    assert_eq!(
+        resolve_bearer_token_for_url(
+            "https://artifacts.example.com/team-b/go-1.22.0-b/index.json",
+            &rules,
+        )
+        .as_deref(),
+        Some("token-for-team-b")
+    );
+    assert_eq!(
+        resolve_bearer_token_for_url("https://artifacts.example.com/team-ab/index.json", &rules),
+        None,
+        "path prefix /team-a must not match sibling prefix /team-ab"
+    );
+
+    unsafe {
+        std::env::remove_var(key_a);
+        std::env::remove_var(key_b);
+    }
 }

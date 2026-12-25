@@ -124,7 +124,7 @@ fn find_user_config_path() -> Option<PathBuf> {
 }
 
 fn apply_config_layer(
-    pending: &mut HashMap<String, PendingRezSource>,
+    pending: &mut BTreeMap<String, PendingRezSource>,
     cfg: &vx_config::VxConfig,
     config_dir: Option<&Path>,
     preserve_relative_identity: bool,
@@ -244,8 +244,8 @@ fn apply_config_layer(
 ///
 /// Project configuration takes precedence over user configuration; setting `source = ""`
 /// in project configuration clears an inherited user source and restores default provider behavior.
-pub fn active_rez_sources() -> HashMap<String, ActiveRezSource> {
-    let mut pending: HashMap<String, PendingRezSource> = HashMap::new();
+pub fn active_rez_sources() -> BTreeMap<String, ActiveRezSource> {
+    let mut pending: BTreeMap<String, PendingRezSource> = BTreeMap::new();
 
     if let Some(user_path) = find_user_config_path()
         && let Ok(user_cfg) = parse_config(&user_path)
@@ -260,7 +260,7 @@ pub fn active_rez_sources() -> HashMap<String, ActiveRezSource> {
         apply_config_layer(&mut pending, &project_cfg, project_path.parent(), true);
     }
 
-    let mut resolved = HashMap::new();
+    let mut resolved = BTreeMap::new();
     for (provider_name, item) in pending {
         if let Some(err) = item.missing_source_error {
             resolved.insert(provider_name, ActiveRezSource::Invalid(err));
@@ -301,19 +301,48 @@ pub fn active_rez_source_for_tool(tool_name: &str) -> Option<Result<RezSourceInf
     }
 }
 
+/// Return an error when `tool_name` has an invalid explicit Rez source configuration.
+pub fn ensure_valid_rez_source(tool_name: &str) -> anyhow::Result<()> {
+    if let Some(Err(err)) = active_rez_source_for_tool(tool_name) {
+        return Err(anyhow::anyhow!("{err}"));
+    }
+    Ok(())
+}
+
 /// Collect origin-scoped authentication rules for all valid configured Rez sources.
-pub fn active_source_auth_rules() -> Vec<SourceAuthRule> {
-    let mut rules: Vec<SourceAuthRule> = Vec::new();
-    for entry in active_rez_sources().into_values() {
+///
+/// Iterates deterministically in provider-name order, prefers explicit `token_env`
+/// over implicit defaults when merging the same `(origin, path_prefix)`, and returns
+/// an error if two providers declare conflicting explicit `token_env` variables for
+/// the exact same origin and path prefix.
+pub fn active_source_auth_rules() -> anyhow::Result<Vec<SourceAuthRule>> {
+    let mut merged: BTreeMap<(String, Option<String>), SourceAuthRule> = BTreeMap::new();
+    for (provider, entry) in active_rez_sources() {
         if let ActiveRezSource::Valid(source) = entry {
             for rule in source.auth_rules() {
-                if !rules.iter().any(|existing| existing.origin == rule.origin) {
-                    rules.push(rule);
+                let key = (rule.origin.clone(), rule.path_prefix.clone());
+                match merged.get_mut(&key) {
+                    None => {
+                        merged.insert(key, rule);
+                    }
+                    Some(existing) => match (&existing.token_env, &rule.token_env) {
+                        (None, Some(_)) => {
+                            existing.token_env = rule.token_env;
+                        }
+                        (Some(existing_env), Some(new_env)) if existing_env != new_env => {
+                            let scope = key.1.as_deref().unwrap_or("");
+                            anyhow::bail!(
+                                "Conflicting token_env for Rez source '{}{scope}' (provider '{provider}' uses '{new_env}', conflicting with '{existing_env}')",
+                                key.0
+                            );
+                        }
+                        _ => {}
+                    },
                 }
             }
         }
     }
-    rules
+    Ok(merged.into_values().collect())
 }
 
 /// Build a registry using static registration only.
@@ -945,7 +974,7 @@ pub fn get_runtime_platform_label(runtime_name: &str) -> Option<String> {
 
 /// Create a runtime context for operations
 pub fn create_context() -> anyhow::Result<RuntimeContext> {
-    let auth_rules = active_source_auth_rules();
+    let auth_rules = active_source_auth_rules()?;
     if auth_rules.is_empty() {
         create_runtime_context()
     } else {

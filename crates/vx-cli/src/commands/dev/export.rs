@@ -99,6 +99,7 @@ pub async fn generate_env_export(config: &ConfigView, format: ExportFormat) -> R
     // Create RuntimeSpecs with proper bin directories from runtime providers
     let mut tool_specs = Vec::new();
     for (tool_name, version) in &config.tools {
+        crate::registry::ensure_valid_rez_source(tool_name)?;
         // Merge runtime-specific environment variables (e.g., MSVC's INCLUDE, LIB)
         if let Some(provider) = registry.providers().iter().find(|p| p.supports(tool_name))
             && let Some(runtime) = provider.get_runtime(tool_name)
@@ -109,7 +110,7 @@ pub async fn generate_env_export(config: &ConfigView, format: ExportFormat) -> R
             }
         }
 
-        tool_specs.push(build_runtime_spec(&registry, &context, tool_name, version).await);
+        tool_specs.push(build_runtime_spec(&registry, &context, tool_name, version).await?);
     }
 
     // Build environment using ToolEnvironment
