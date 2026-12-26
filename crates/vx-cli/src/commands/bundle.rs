@@ -2007,6 +2007,7 @@ pub async fn handle_import(archive: &Path, force: bool, verbose: bool) -> Result
 
         // Build exact manifest tool roots so symlink validation never guesses by path depth.
         let tool_roots = collect_manifest_tool_roots(&manifest);
+        #[cfg(not(unix))]
         let host_platform = current_platform();
         let mut virtual_symlinks: HashMap<String, Vec<(String, PathBuf)>> = HashMap::new();
 
