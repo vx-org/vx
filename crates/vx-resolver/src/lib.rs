@@ -51,10 +51,11 @@ pub use config::{DEFAULT_RESOLUTION_CACHE_TTL, ResolverConfig};
 pub use vx_config::{CheckConfig, ToolchainPinMismatch};
 
 pub use executor::{
-    BUNDLE_DIR, BUNDLE_MANIFEST, BundleContext, BundleManifest, BundledToolInfo, Executor,
-    ProjectToolsConfig, clear_bin_dir_cache, execute_bundle, execute_system_runtime,
+    BUNDLE_DIR, BUNDLE_MANIFEST, BundleContext, BundleManifest, BundledRezMetadata,
+    BundledToolInfo, Executor, ProjectToolsConfig, activate_bundle_environment,
+    bundle_env_overrides, clear_bin_dir_cache, execute_bundle, execute_system_runtime,
     exit_code_from_status, has_bundle, invalidate_bin_dir_cache, is_ctrl_c_exit, is_online,
-    try_get_bundle_context,
+    try_get_bundle_context, try_get_bundle_context_for_version,
 };
 
 // Pipeline types (RFC 0029)

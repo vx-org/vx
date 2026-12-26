@@ -18,13 +18,45 @@
 //! See <https://github.com/vx-org/vx/issues/1083>.
 
 use crate::commands::common::find_system_tool;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use vx_env::RuntimeSpec;
 use vx_runtime::{ProviderRegistry, Runtime, RuntimeContext};
 use vx_starlark::{RuntimeMeta, global_registry};
 
+/// Resolve a project-local bundle context for `tool` matching `version`,
+/// using the owning runtime's executable name when available.
+pub fn resolve_project_bundle(
+    registry: &ProviderRegistry,
+    tool: &str,
+    version: &str,
+) -> Option<vx_resolver::BundleContext> {
+    let exe_name = registry
+        .get_runtime(tool)
+        .map(|rt| rt.executable_name().to_string())
+        .unwrap_or_else(|| tool.to_string());
+    vx_resolver::try_get_bundle_context_for_version(tool, &exe_name, version)
+        .or_else(|| vx_resolver::try_get_bundle_context_for_version(tool, tool, version))
+}
+
+/// Collect relocated toolchain environment overrides (`CARGO_HOME`, `RUSTUP_HOME`, `GOROOT`)
+/// for any tools resolved from the project bundle.
+pub fn bundle_toolchain_env(
+    registry: &ProviderRegistry,
+    tools: &[(String, String)],
+) -> HashMap<String, String> {
+    let mut overrides = HashMap::new();
+    for (tool_name, version) in tools {
+        if let Some(bundle_ctx) = resolve_project_bundle(registry, tool_name, version) {
+            overrides.extend(vx_resolver::bundle_env_overrides(&bundle_ctx));
+        }
+    }
+    overrides
+}
+
 /// Collect project bundles in stable order before the specs are consumed by
-/// the PATH builder. Legacy providers contribute through their existing hooks.
+/// the PATH builder. Project `.vx/bundle` entries take precedence over the global
+/// store so isolated offline environments keep the bundled Rez identity.
 pub async fn installed_rez_bundles(
     registry: &ProviderRegistry,
     context: &RuntimeContext,
@@ -34,6 +66,12 @@ pub async fn installed_rez_bundles(
     ordered.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     let mut bundles = Vec::new();
     for spec in ordered {
+        if let Some(bundle_ctx) = resolve_project_bundle(registry, &spec.name, &spec.version) {
+            if let Some(req) = bundle_ctx.rez_request {
+                bundles.push(req);
+            }
+            continue;
+        }
         let runtime = registry.get_runtime(&spec.name).or_else(|| {
             registry
                 .providers()
@@ -101,6 +139,16 @@ pub async fn build_runtime_spec(
 ) -> anyhow::Result<RuntimeSpec> {
     crate::registry::ensure_valid_rez_source(tool)?;
     let mut bin_dirs: Vec<String> = vec!["bin".to_string()];
+
+    // Prefer a matching project-local bundle before touching global store or host PATH.
+    if let Some(bundle_ctx) = resolve_project_bundle(registry, tool, version)
+        && let Some(bin_dir) = bundle_ctx.executable.parent()
+    {
+        return Ok(
+            RuntimeSpec::with_bin_dirs(tool, &bundle_ctx.version, bin_dirs)
+                .set_resolved_bin_dir(bin_dir.to_path_buf()),
+        );
+    }
 
     let providers = registry.providers();
     if let Some(provider) = providers.iter().find(|p| p.supports(tool))

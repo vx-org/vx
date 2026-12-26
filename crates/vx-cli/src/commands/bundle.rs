@@ -30,7 +30,8 @@ use vx_runtime::manifest_runtime::integrity::REZ_ARTIFACT_RECEIPT_FILE;
 
 // Re-export from vx_resolver for consistency
 pub use vx_resolver::{
-    BUNDLE_DIR, BUNDLE_MANIFEST, BundleContext, has_bundle, is_online, try_get_bundle_context,
+    BUNDLE_DIR, BUNDLE_MANIFEST, BundleContext, BundledRezMetadata, has_bundle, is_online,
+    try_get_bundle_context,
 };
 
 /// Bundle manifest containing metadata about the bundled environment
@@ -90,6 +91,9 @@ pub struct BundledTool {
     /// Safe non-secret metadata preserved from `vx.lock`
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
+    /// Platform-specific relocatable Rez activation metadata
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub platform_rez: BTreeMap<String, BundledRezMetadata>,
 }
 
 impl BundledTool {
@@ -192,11 +196,18 @@ impl BundleManifest {
         }
     }
 
-    /// Save manifest to file
+    /// Save manifest to file atomically (write sibling temp file, then rename)
     pub fn save(&self, path: &Path) -> Result<()> {
         let content = serde_json::to_string_pretty(self)?;
-        fs::write(path, content)
-            .with_context(|| format!("Failed to write bundle manifest: {}", path.display()))?;
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let tmp_path = staging_dir_path(parent, ".manifest-tmp");
+        fs::write(&tmp_path, content)
+            .with_context(|| format!("Failed to write bundle manifest: {}", tmp_path.display()))?;
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("Failed to replace bundle manifest: {}", path.display()));
+        }
         Ok(())
     }
 
@@ -234,6 +245,7 @@ impl BundleManifest {
             rez_build: None,
             rez_source_id: None,
             metadata: BTreeMap::new(),
+            platform_rez: BTreeMap::new(),
         });
 
         // Update version if different (should be same across platforms)
@@ -261,12 +273,18 @@ impl BundleManifest {
         rez_build: Option<String>,
         rez_source_id: Option<String>,
         metadata: BTreeMap<String, String>,
+        rez_metadata: Option<BundledRezMetadata>,
     ) {
         self.add_tool_platform(name.clone(), platform, version, path, size, source);
         if let Some(tool) = self.tools.get_mut(&name) {
             tool.platform_digests.insert(platform.to_string(), digest);
             if let Some(abi) = abi {
                 tool.platform_abis.insert(platform.to_string(), abi);
+            }
+            if let Some(rez) = rez_metadata {
+                tool.platform_rez.insert(platform.to_string(), rez);
+            } else {
+                tool.platform_rez.remove(platform);
             }
             tool.checksum = checksum;
             tool.rez_build = rez_build;
@@ -340,6 +358,7 @@ struct ResolvedToolSource {
     rez_build: Option<String>,
     checksum: Option<String>,
     metadata: BTreeMap<String, String>,
+    rez_metadata: Option<BundledRezMetadata>,
 }
 
 fn is_valid_sha256_hex(value: &str) -> bool {
@@ -444,12 +463,87 @@ fn read_and_verify_rez_receipt(
     }
 }
 
-fn resolve_locked_tool_source(
+async fn capture_rez_metadata(
+    runtime: Option<&dyn vx_runtime::Runtime>,
+    version: &str,
+    store_path: &Path,
+    ctx: &vx_runtime::RuntimeContext,
+    explicit_rez: bool,
+) -> Result<Option<BundledRezMetadata>> {
+    let Some(runtime) = runtime else {
+        return Ok(None);
+    };
+    let req = match runtime.installed_rez_bundle(version, ctx).await {
+        Ok(Some(req)) => req,
+        Ok(None) => return Ok(None),
+        Err(err) if explicit_rez => return Err(err),
+        Err(err) => {
+            tracing::debug!(
+                "Skipping optional Rez bundle metadata for {} {}: {err}",
+                runtime.name(),
+                version
+            );
+            return Ok(None);
+        }
+    };
+
+    let rel_repo = if req.repository.is_absolute() {
+        let stripped = req.repository.strip_prefix(store_path).map_err(|_| {
+            anyhow::anyhow!(
+                "Rez repository '{}' is outside tool store '{}'",
+                req.repository.display(),
+                store_path.display()
+            )
+        })?;
+        let text = stripped.to_string_lossy().replace('\\', "/");
+        if text.is_empty() {
+            ".".to_string()
+        } else {
+            text
+        }
+    } else {
+        let text = req.repository.to_string_lossy().replace('\\', "/");
+        if text.is_empty() {
+            ".".to_string()
+        } else {
+            text
+        }
+    };
+
+    let required_package_path = req
+        .required_package_path
+        .map(|p| p.to_string_lossy().replace('\\', "/"));
+
+    Ok(Some(BundledRezMetadata {
+        bundle_schema_version: req.bundle_schema_version,
+        repository: rel_repo,
+        requirements: req.requirements,
+        platform: req.platform,
+        architecture: req.architecture,
+        program: req.program.to_string_lossy().replace('\\', "/"),
+        program_args: req.program_args,
+        required_package_path,
+        checksum_url: req.checksum_url.map(|u| strip_url_userinfo(&u)),
+        index_url: req.index_url.map(|u| strip_url_userinfo(&u)),
+    }))
+}
+
+async fn resolve_locked_tool_source(
+    registry: &ProviderRegistry,
+    ctx: &vx_runtime::RuntimeContext,
     store_dir: &Path,
     tool_name: &str,
     locked: &LockedTool,
 ) -> Result<ResolvedToolSource> {
+    let provider_name = registry
+        .providers()
+        .into_iter()
+        .find(|p| p.supports(tool_name))
+        .map(|p| p.name().to_string())
+        .unwrap_or_else(|| crate::registry::provider_name_for_tool(tool_name));
+    let runtime = registry.get_runtime(tool_name);
     let active_rez = crate::registry::active_rez_source_for_tool(tool_name);
+    let explicit_rez = matches!(active_rez, Some(Ok(_)));
     let (store_path, portable_source, rez_source_id, rez_build) = match active_rez {
         Some(Err(err)) => {
             return Err(anyhow::anyhow!(
@@ -472,7 +566,7 @@ fn resolve_locked_tool_source(
             }
             let build = locked.metadata.get("rez_build").cloned().or_else(|| {
                 rez_source
-                    .resolve_release_tag(tool_name, &locked.version)
+                    .resolve_release_tag(&provider_name, &locked.version)
                     .ok()
             });
             (
@@ -490,8 +584,12 @@ fn resolve_locked_tool_source(
                     locked.source
                 ));
             }
+            let store_name = runtime
+                .as_ref()
+                .map(|rt| rt.store_name().to_string())
+                .unwrap_or_else(|| tool_name.to_string());
             (
-                store_dir.join(tool_name).join(&locked.version),
+                store_dir.join(store_name).join(&locked.version),
                 sanitize_source_string(&locked.source),
                 None,
                 locked.metadata.get("rez_build").cloned(),
@@ -509,6 +607,14 @@ fn resolve_locked_tool_source(
 
     let checksum = read_and_verify_rez_receipt(&store_path, locked.checksum.as_deref())?;
     let metadata = sanitize_metadata(&locked.metadata);
+    let rez_metadata = capture_rez_metadata(
+        runtime.as_deref(),
+        &locked.version,
+        &store_path,
+        ctx,
+        explicit_rez,
+    )
+    .await?;
 
     Ok(ResolvedToolSource {
         store_path,
@@ -517,6 +623,7 @@ fn resolve_locked_tool_source(
         rez_build,
         checksum,
         metadata,
+        rez_metadata,
     })
 }
 
@@ -541,55 +648,113 @@ fn expand_locked_dependencies(lockfile: &LockFile, roots: Vec<String>) -> Vec<St
     visited.into_iter().collect()
 }
 
-fn collect_relative_files(
+enum CollectedEntry {
+    File(PathBuf),
+    Symlink(PathBuf),
+}
+
+fn is_safe_relative_symlink(entry_rel: &Path, target: &Path) -> bool {
+    let raw = target.to_string_lossy();
+    if raw.is_empty() || raw.contains(':') || target.is_absolute() {
+        return false;
+    }
+    let mut depth: isize = 0;
+    if let Some(parent) = entry_rel.parent() {
+        for comp in parent.components() {
+            match comp {
+                Component::Normal(_) => depth += 1,
+                Component::CurDir => {}
+                _ => return false,
+            }
+        }
+    }
+    for comp in target.components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+fn collect_relative_entries(
     base: &Path,
     current: &Path,
-    out: &mut Vec<(String, PathBuf)>,
+    out: &mut Vec<(String, CollectedEntry)>,
 ) -> Result<()> {
     let mut entries = fs::read_dir(current)?.collect::<std::result::Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
-        if path.is_dir() {
-            collect_relative_files(base, &path, out)?;
-        } else if path.is_file() {
+        let meta = fs::symlink_metadata(&path)?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
             let rel = path
                 .strip_prefix(base)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
-            out.push((rel, path));
+            let target = fs::read_link(&path)?;
+            out.push((rel, CollectedEntry::Symlink(target)));
+        } else if ft.is_dir() {
+            collect_relative_entries(base, &path, out)?;
+        } else if ft.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, CollectedEntry::File(path)));
         }
     }
     Ok(())
 }
 
-/// Compute a deterministic SHA-256 tree digest (`sha256:<hex>`), total byte size, and file count.
+/// Compute a deterministic SHA-256 tree digest (`sha256:<hex>`), total byte size, and entry count.
 fn compute_dir_digest(dir: &Path) -> Result<(String, u64, usize)> {
-    let mut files = Vec::new();
-    collect_relative_files(dir, dir, &mut files)?;
-    files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut entries = Vec::new();
+    collect_relative_entries(dir, dir, &mut entries)?;
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut hasher = Sha256::new();
     let mut total_bytes = 0u64;
     let mut buf = [0u8; 16 * 1024];
 
-    for (rel, path) in &files {
-        let len = fs::metadata(path)?.len();
-        total_bytes += len;
-        hasher.update(b"F\0");
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(len.to_le_bytes());
-        hasher.update(b"\0");
+    for (rel, item) in &entries {
+        match item {
+            CollectedEntry::File(path) => {
+                let len = fs::metadata(path)?.len();
+                total_bytes += len;
+                hasher.update(b"F\0");
+                hasher.update(rel.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(len.to_le_bytes());
+                hasher.update(b"\0");
 
-        let mut file = fs::File::open(path)?;
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
+                let mut file = fs::File::open(path)?;
+                loop {
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                }
             }
-            hasher.update(&buf[..n]);
+            CollectedEntry::Symlink(target) => {
+                let target_str = target.to_string_lossy().replace('\\', "/");
+                hasher.update(b"L\0");
+                hasher.update(rel.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(target_str.as_bytes());
+                hasher.update(b"\0");
+            }
         }
     }
 
@@ -599,7 +764,7 @@ fn compute_dir_digest(dir: &Path) -> Result<(String, u64, usize)> {
         .map(|b| format!("{b:02x}"))
         .collect();
     let digest = format!("sha256:{hex}");
-    Ok((digest, total_bytes, files.len()))
+    Ok((digest, total_bytes, entries.len()))
 }
 
 fn is_safe_archive_path(path: &Path) -> bool {
@@ -716,8 +881,8 @@ fn is_leap_year(year: i32) -> bool {
 
 /// Handle bundle create command
 pub async fn handle_create(
-    _registry: &ProviderRegistry,
-    _ctx: &vx_runtime::RuntimeContext,
+    registry: &ProviderRegistry,
+    ctx: &vx_runtime::RuntimeContext,
     tools: Option<Vec<String>>,
     verbose: bool,
 ) -> Result<()> {
@@ -768,7 +933,9 @@ pub async fn handle_create(
                 LOCK_FILE_NAME
             )
         })?;
-        let resolved = resolve_locked_tool_source(&vx_paths.store_dir, tool_name, locked)?;
+        let resolved =
+            resolve_locked_tool_source(registry, ctx, &vx_paths.store_dir, tool_name, locked)
+                .await?;
         resolved_tools.push((tool_name.clone(), locked.clone(), resolved));
     }
 
@@ -824,6 +991,7 @@ pub async fn handle_create(
                 resolved.rez_build.clone(),
                 resolved.rez_source_id.clone(),
                 resolved.metadata.clone(),
+                resolved.rez_metadata.clone(),
             );
 
             println!(
@@ -867,10 +1035,10 @@ pub async fn handle_create(
     Ok(())
 }
 
-/// Handle bundle update command (incremental)
+/// Handle bundle update command (incremental and atomic)
 pub async fn handle_update(
-    _registry: &ProviderRegistry,
-    _ctx: &vx_runtime::RuntimeContext,
+    registry: &ProviderRegistry,
+    ctx: &vx_runtime::RuntimeContext,
     tools: Option<Vec<String>>,
     verbose: bool,
 ) -> Result<()> {
@@ -939,7 +1107,9 @@ pub async fn handle_update(
                 LOCK_FILE_NAME
             )
         })?;
-        let resolved = resolve_locked_tool_source(&vx_paths.store_dir, tool_name, locked)?;
+        let resolved =
+            resolve_locked_tool_source(registry, ctx, &vx_paths.store_dir, tool_name, locked)
+                .await?;
 
         let existing_tool = manifest.tools.get(tool_name);
         let identity_changed = existing_tool.is_some_and(|bundled| {
@@ -947,6 +1117,7 @@ pub async fn handle_update(
                 || bundled.source != resolved.portable_source
                 || bundled.rez_source_id != resolved.rez_source_id
                 || bundled.rez_build != resolved.rez_build
+                || bundled.platform_rez.get(&platform) != resolved.rez_metadata.as_ref()
                 || (resolved.checksum.is_some() && bundled.checksum != resolved.checksum)
         });
         let platform_missing =
@@ -972,89 +1143,204 @@ pub async fn handle_update(
         ));
     }
 
-    for (tool_name, locked, resolved, old_version, identity_changed, platform_missing) in
-        pending_updates
-    {
-        let dest_path = bundle_store
-            .join(&tool_name)
-            .join(&locked.version)
-            .join(&platform);
-        let staged_tool_dir = staging_dir_path(&bundle_dir, ".bundle-tool-tmp");
-        copy_dir_recursive(&resolved.store_path, &staged_tool_dir)?;
+    // Phase 2: stage and verify ALL pending tool payloads before mutating the bundle.
+    struct StagedUpdate {
+        tool_name: String,
+        locked: LockedTool,
+        resolved: ResolvedToolSource,
+        old_version: Option<String>,
+        identity_changed: bool,
+        platform_missing: bool,
+        staged_dir: PathBuf,
+        dest_path: PathBuf,
+        digest: String,
+        size: u64,
+    }
 
-        let (digest, size, file_count) = match compute_dir_digest(&staged_tool_dir) {
-            Ok(v) => v,
-            Err(err) => {
+    let mut staged_updates: Vec<StagedUpdate> = Vec::with_capacity(pending_updates.len());
+    let stage_result: Result<()> = (|| {
+        for (tool_name, locked, resolved, old_version, identity_changed, platform_missing) in
+            pending_updates
+        {
+            let dest_path = bundle_store
+                .join(&tool_name)
+                .join(&locked.version)
+                .join(&platform);
+            let staged_tool_dir = staging_dir_path(&bundle_dir, ".bundle-tool-tmp");
+            if let Err(err) = copy_dir_recursive(&resolved.store_path, &staged_tool_dir) {
                 let _ = fs::remove_dir_all(&staged_tool_dir);
                 return Err(err);
             }
-        };
-        if file_count == 0 {
-            let _ = fs::remove_dir_all(&staged_tool_dir);
-            return Err(anyhow::anyhow!(
-                "Tool '{}@{}' store directory is empty (source: '{}')",
+
+            let (digest, size, file_count) = match compute_dir_digest(&staged_tool_dir) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&staged_tool_dir);
+                    return Err(err);
+                }
+            };
+            if file_count == 0 {
+                let _ = fs::remove_dir_all(&staged_tool_dir);
+                return Err(anyhow::anyhow!(
+                    "Tool '{}@{}' store directory is empty (source: '{}')",
+                    tool_name,
+                    locked.version,
+                    resolved.portable_source
+                ));
+            }
+
+            staged_updates.push(StagedUpdate {
                 tool_name,
-                locked.version,
-                resolved.portable_source
+                locked,
+                resolved,
+                old_version,
+                identity_changed,
+                platform_missing,
+                staged_dir: staged_tool_dir,
+                dest_path,
+                digest,
+                size,
+            });
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = stage_result {
+        for item in &staged_updates {
+            let _ = fs::remove_dir_all(&item.staged_dir);
+        }
+        return Err(err);
+    }
+
+    // Phase 3: swap all staged directories into place with rollback until manifest is saved.
+    let mut swapped: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged_updates.len());
+    let mut obsolete_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut update_lines: Vec<String> = Vec::with_capacity(staged_updates.len());
+
+    let commit_result: Result<()> = (|| {
+        for (idx, item) in staged_updates.iter().enumerate() {
+            if let Some(parent) = item.dest_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let backup = if item.dest_path.exists() {
+                let b = staging_dir_path(
+                    item.dest_path.parent().unwrap_or(Path::new(".")),
+                    ".bundle-old",
+                );
+                if let Err(err) = fs::rename(&item.dest_path, &b) {
+                    for leftover in &staged_updates[idx..] {
+                        let _ = fs::remove_dir_all(&leftover.staged_dir);
+                    }
+                    return Err(err).with_context(|| {
+                        format!(
+                            "Failed to back up existing bundle dir {}",
+                            item.dest_path.display()
+                        )
+                    });
+                }
+                Some(b)
+            } else {
+                None
+            };
+
+            if let Err(err) = fs::rename(&item.staged_dir, &item.dest_path) {
+                if let Some(ref b) = backup {
+                    let _ = fs::rename(b, &item.dest_path);
+                }
+                for leftover in &staged_updates[idx..] {
+                    let _ = fs::remove_dir_all(&leftover.staged_dir);
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "Failed to move staged bundle into {}",
+                        item.dest_path.display()
+                    )
+                });
+            }
+            swapped.push((item.dest_path.clone(), backup));
+
+            let action = if item.identity_changed {
+                if let Some(ref old_ver) = item.old_version
+                    && old_ver != &item.locked.version
+                {
+                    let version_dir = bundle_store.join(&item.tool_name).join(old_ver);
+                    let old_path = version_dir.join(&platform);
+                    obsolete_dirs.push((old_path, version_dir));
+                }
+                updated += 1;
+                "↑"
+            } else if item.platform_missing {
+                platform_added += 1;
+                "⊕"
+            } else {
+                added += 1;
+                "+"
+            };
+
+            manifest.set_tool_platform_details(
+                item.tool_name.clone(),
+                &platform,
+                item.locked.version.clone(),
+                format!(
+                    "store/{}/{}/{}",
+                    item.tool_name, item.locked.version, platform
+                ),
+                item.size,
+                item.digest.clone(),
+                abi.clone(),
+                item.resolved.portable_source.clone(),
+                item.resolved.checksum.clone(),
+                item.resolved.rez_build.clone(),
+                item.resolved.rez_source_id.clone(),
+                item.resolved.metadata.clone(),
+                item.resolved.rez_metadata.clone(),
+            );
+
+            update_lines.push(format!(
+                "  {} {} {} [{}] ({} MB)",
+                action,
+                item.tool_name,
+                item.locked.version,
+                platform,
+                item.size / 1024 / 1024
             ));
         }
 
-        if let Some(parent) = dest_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        replace_dir(&staged_tool_dir, &dest_path)?;
+        // Atomically save manifest before removing backups or obsolete version dirs.
+        manifest.created_at = now_rfc3339();
+        manifest.save(&manifest_path)?;
+        Ok(())
+    })();
 
-        let action = if identity_changed {
-            if let Some(ref old_ver) = old_version
-                && old_ver != &locked.version
-            {
-                let old_path = bundle_store.join(&tool_name).join(old_ver).join(&platform);
-                if old_path.exists() {
-                    fs::remove_dir_all(&old_path)?;
-                }
-                let version_dir = bundle_store.join(&tool_name).join(old_ver);
-                if version_dir.exists() && fs::read_dir(&version_dir)?.next().is_none() {
-                    fs::remove_dir_all(&version_dir)?;
-                }
+    if let Err(err) = commit_result {
+        for (dest, backup) in swapped.into_iter().rev() {
+            let _ = fs::remove_dir_all(&dest);
+            if let Some(b) = backup {
+                let _ = fs::rename(b, dest);
             }
-            updated += 1;
-            "↑"
-        } else if platform_missing {
-            platform_added += 1;
-            "⊕"
-        } else {
-            added += 1;
-            "+"
-        };
-
-        manifest.set_tool_platform_details(
-            tool_name.clone(),
-            &platform,
-            locked.version.clone(),
-            format!("store/{}/{}/{}", tool_name, locked.version, platform),
-            size,
-            digest,
-            abi.clone(),
-            resolved.portable_source,
-            resolved.checksum,
-            resolved.rez_build,
-            resolved.rez_source_id,
-            resolved.metadata,
-        );
-
-        println!(
-            "  {} {} {} [{}] ({} MB)",
-            action,
-            tool_name,
-            locked.version,
-            platform,
-            size / 1024 / 1024
-        );
+        }
+        return Err(err);
     }
 
-    // Update timestamp and save
-    manifest.created_at = now_rfc3339();
-    manifest.save(&manifest_path)?;
+    for (_, backup) in swapped {
+        if let Some(b) = backup {
+            let _ = fs::remove_dir_all(b);
+        }
+    }
+    for (old_path, version_dir) in obsolete_dirs {
+        if old_path.exists() {
+            let _ = fs::remove_dir_all(&old_path);
+        }
+        if version_dir.exists()
+            && let Ok(mut entries) = fs::read_dir(&version_dir)
+            && entries.next().is_none()
+        {
+            let _ = fs::remove_dir_all(&version_dir);
+        }
+    }
+    for line in update_lines {
+        println!("{line}");
+    }
 
     if updated == 0 && added == 0 && platform_added == 0 {
         println!("✓ Bundle is up to date for {}", platform);
@@ -1495,8 +1781,41 @@ pub async fn handle_import(archive: &Path, force: bool, verbose: bool) -> Result
                     println!("  Found manifest");
                 }
             } else if path.starts_with("store/") {
-                if !entry.header().entry_type().is_file() {
-                    if entry.header().entry_type().is_dir() {
+                let entry_type = entry.header().entry_type();
+                if entry_type.is_symlink() {
+                    let target = entry
+                        .link_name()?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Symlink entry in bundle archive missing link target: {}",
+                                path.display()
+                            )
+                        })?
+                        .into_owned();
+                    let rel_in_tool = strip_bundle_tool_prefix(&path);
+                    if !is_safe_relative_symlink(rel_in_tool, &target) {
+                        return Err(anyhow::anyhow!(
+                            "Refusing unsafe symlink in bundle archive: {} -> {}",
+                            path.display(),
+                            target.display()
+                        ));
+                    }
+                    let dest_path = staged_dir.join(&path);
+                    if let Some(parent) = dest_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::fs::symlink(&target, &dest_path)?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = dest_path;
+                    }
+                    continue;
+                }
+                if !entry_type.is_file() {
+                    if entry_type.is_dir() {
                         fs::create_dir_all(staged_dir.join(&path))?;
                     }
                     continue;
@@ -1559,6 +1878,27 @@ pub async fn handle_import(archive: &Path, force: bool, verbose: bool) -> Result
                         rel
                     ));
                 }
+                let (actual_digest, _, entry_count) = compute_dir_digest(&target_dir)?;
+                if entry_count == 0 {
+                    return Err(anyhow::anyhow!(
+                        "Archive payload for tool '{}@{}' at '{}' is empty",
+                        tool_name,
+                        tool.version,
+                        rel
+                    ));
+                }
+                if let Some(expected_digest) = tool
+                    .platform_digests
+                    .get(&manifest.platform)
+                    .or_else(|| tool.platform_digests.values().next())
+                    && &actual_digest != expected_digest
+                {
+                    return Err(anyhow::anyhow!(
+                        "Archive payload digest mismatch for '{}@{}': expected {expected_digest}, found {actual_digest}",
+                        tool_name,
+                        tool.version
+                    ));
+                }
             } else {
                 for (platform, rel) in &tool.platform_paths {
                     if !is_safe_archive_path(Path::new(rel)) {
@@ -1574,15 +1914,22 @@ pub async fn handle_import(archive: &Path, force: bool, verbose: bool) -> Result
                             tool.version
                         ));
                     }
-                    if let Some(expected_digest) = tool.platform_digests.get(platform) {
-                        let (actual_digest, _, _) = compute_dir_digest(&target_dir)?;
-                        if &actual_digest != expected_digest {
-                            return Err(anyhow::anyhow!(
-                                "Archive payload digest mismatch for '{}@{}' [{platform}]: expected {expected_digest}, found {actual_digest}",
-                                tool_name,
-                                tool.version
-                            ));
-                        }
+                    let (actual_digest, _, entry_count) = compute_dir_digest(&target_dir)?;
+                    if entry_count == 0 {
+                        return Err(anyhow::anyhow!(
+                            "Archive payload for tool '{}@{}' [{platform}] at '{rel}' is empty",
+                            tool_name,
+                            tool.version
+                        ));
+                    }
+                    if let Some(expected_digest) = tool.platform_digests.get(platform)
+                        && &actual_digest != expected_digest
+                    {
+                        return Err(anyhow::anyhow!(
+                            "Archive payload digest mismatch for '{}@{}' [{platform}]: expected {expected_digest}, found {actual_digest}",
+                            tool_name,
+                            tool.version
+                        ));
                     }
                 }
             }
@@ -1614,18 +1961,64 @@ pub async fn handle_import(archive: &Path, force: bool, verbose: bool) -> Result
     Ok(())
 }
 
+/// Strip `store/<tool>/<version>[/<platform>]/` from an archive entry path so symlink
+/// escape checks confine links inside their owning tool payload directory.
+fn strip_bundle_tool_prefix(path: &Path) -> &Path {
+    let mut comps = path.components();
+    let _store = comps.next();
+    let _tool = comps.next();
+    let _ver = comps.next();
+    let rest_after_ver = comps.as_path();
+    let count = rest_after_ver.components().count();
+    if count >= 2 {
+        let mut after_plat = rest_after_ver.components();
+        let _plat = after_plat.next();
+        after_plat.as_path()
+    } else {
+        rest_after_ver
+    }
+}
+
 /// Add a directory recursively to a tar archive in deterministic sorted order.
-/// Uses append_path_with_name for PAX extension support (long paths)
+/// Uses append_path_with_name for PAX extension support (long paths) and preserves safe relative symlinks.
 fn add_dir_to_tar<W: Write>(tar: &mut tar::Builder<W>, src: &Path, prefix: &str) -> Result<()> {
+    add_dir_to_tar_inner(tar, src, src, prefix)
+}
+
+fn add_dir_to_tar_inner<W: Write>(
+    tar: &mut tar::Builder<W>,
+    root: &Path,
+    src: &Path,
+    prefix: &str,
+) -> Result<()> {
     let mut entries = fs::read_dir(src)?.collect::<std::result::Result<Vec<_>, _>>()?;
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
         let name = entry.file_name();
         let tar_path = format!("{}/{}", prefix, name.to_string_lossy());
+        let meta = fs::symlink_metadata(&path)?;
+        let ft = meta.file_type();
 
-        if path.is_dir() {
-            add_dir_to_tar(tar, &path, &tar_path)?;
+        if ft.is_symlink() {
+            let target = fs::read_link(&path)?;
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            if !is_safe_relative_symlink(rel, &target) {
+                return Err(anyhow::anyhow!(
+                    "Refusing unsafe symlink outside bundle root: {} -> {}",
+                    path.display(),
+                    target.display()
+                ));
+            }
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            header.set_mode(0o777);
+            header.set_cksum();
+            tar.append_link(&mut header, &tar_path, &target)
+                .with_context(|| format!("Failed to add symlink {} to archive", tar_path))?;
+        } else if ft.is_dir() {
+            add_dir_to_tar_inner(tar, root, &path, &tar_path)?;
         } else {
             // Use append_path_with_name which handles long paths automatically
             // by using PAX extensions when necessary
@@ -1637,8 +2030,12 @@ fn add_dir_to_tar<W: Write>(tar: &mut tar::Builder<W>, src: &Path, prefix: &str)
     Ok(())
 }
 
-/// Copy directory recursively and return total size
+/// Copy directory recursively (preserving safe relative symlinks on Unix) and return total size
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64> {
+    copy_dir_recursive_inner(src, src, dst)
+}
+
+fn copy_dir_recursive_inner(root: &Path, src: &Path, dst: &Path) -> Result<u64> {
     let mut total_size = 0u64;
 
     if !dst.exists() {
@@ -1649,18 +2046,43 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64> {
         let entry = entry?;
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
+        let meta = fs::symlink_metadata(&src_path)?;
+        let ft = meta.file_type();
 
-        if src_path.is_dir() {
-            total_size += copy_dir_recursive(&src_path, &dst_path)?;
+        if ft.is_symlink() {
+            let target = fs::read_link(&src_path)?;
+            let rel = src_path.strip_prefix(root).unwrap_or(&src_path);
+            if !is_safe_relative_symlink(rel, &target) {
+                return Err(anyhow::anyhow!(
+                    "Refusing unsafe symlink outside tool store root: {} -> {}",
+                    src_path.display(),
+                    target.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&target, &dst_path).with_context(|| {
+                    format!(
+                        "Failed to preserve symlink {} -> {}",
+                        dst_path.display(),
+                        target.display()
+                    )
+                })?;
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = dst_path;
+            }
+        } else if ft.is_dir() {
+            total_size += copy_dir_recursive_inner(root, &src_path, &dst_path)?;
         } else {
-            let metadata = fs::metadata(&src_path)?;
-            total_size += metadata.len();
+            total_size += meta.len();
             fs::copy(&src_path, &dst_path)?;
 
             // Preserve executable permissions on Unix
             #[cfg(unix)]
             {
-                let perms = metadata.permissions();
+                let perms = meta.permissions();
                 fs::set_permissions(&dst_path, perms)?;
             }
         }
@@ -1711,6 +2133,7 @@ mod tests {
                 rez_build: None,
                 rez_source_id: None,
                 metadata: BTreeMap::new(),
+                platform_rez: BTreeMap::new(),
             },
         );
 

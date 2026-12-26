@@ -2128,7 +2128,7 @@ impl CommandHandler for Commands {
                     inherit_system: *inherit_system,
                     passenv: passenv.clone(),
                 };
-                commands::dev::handle(&args).await
+                commands::dev::handle_with_cache_mode(&args, ctx.cache_mode()).await
             }
 
             Commands::Setup {

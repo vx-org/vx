@@ -30,8 +30,10 @@ mod version_utils;
 // Re-export main types
 pub use bin_dir_cache::{clear_bin_dir_cache, invalidate_bin_dir_cache};
 pub use bundle::{
-    BUNDLE_DIR, BUNDLE_MANIFEST, BundleContext, BundleManifest, BundledToolInfo, execute_bundle,
+    BUNDLE_DIR, BUNDLE_MANIFEST, BundleContext, BundleManifest, BundledRezMetadata,
+    BundledToolInfo, activate_bundle_environment, bundle_env_overrides, execute_bundle,
     execute_system_runtime, has_bundle, is_online, try_get_bundle_context,
+    try_get_bundle_context_for_version,
 };
 pub use executor::Executor;
 pub use project_config::ProjectToolsConfig;

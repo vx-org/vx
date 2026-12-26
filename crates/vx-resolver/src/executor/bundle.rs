@@ -22,6 +22,79 @@ pub const BUNDLE_DIR: &str = "bundle";
 /// Bundle manifest file name
 pub const BUNDLE_MANIFEST: &str = "manifest.json";
 
+/// Relocatable Rez package activation metadata persisted in bundle manifests.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BundledRezMetadata {
+    /// Rez bundle schema version (must be 1).
+    pub bundle_schema_version: u64,
+    /// Relative repository path inside the bundled tool's platform directory (e.g. `"."`).
+    pub repository: String,
+    /// Rez requirements to resolve when activating this bundled tool.
+    pub requirements: Vec<String>,
+    /// Target Rez platform name (`windows`, `linux`, or `osx`).
+    pub platform: String,
+    /// Target Rez architecture name (`x86_64` or `arm_64`).
+    pub architecture: String,
+    /// Program to resolve from the activated Rez environment (relative name/path).
+    pub program: String,
+    /// Fixed leading arguments passed to `program` (e.g. `["-m", "pip"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub program_args: Vec<String>,
+    /// Optional package definition path relative to `repository`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_package_path: Option<String>,
+    /// Optional integrity checksum URL recorded in the install receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum_url: Option<String>,
+    /// Optional integrity index URL recorded in the install receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_url: Option<String>,
+}
+
+impl BundledRezMetadata {
+    /// Build a concrete [`vx_runtime::RezBundleRequest`] rooted inside `tool_root`.
+    /// Rejects unsupported schema versions and unsafe/escaping relative paths.
+    pub fn to_request(
+        &self,
+        tool_root: &std::path::Path,
+    ) -> anyhow::Result<vx_runtime::RezBundleRequest> {
+        anyhow::ensure!(
+            self.bundle_schema_version == 1,
+            "unsupported Rez bundle schema version: {}",
+            self.bundle_schema_version
+        );
+        let repo_path = resolve_safe_subdir(tool_root, &self.repository)?;
+        if let Some(ref req_pkg) = self.required_package_path {
+            anyhow::ensure!(
+                is_safe_relative_bundle_path(req_pkg),
+                "unsafe required_package_path in Rez bundle metadata: {req_pkg}"
+            );
+        }
+        let program_path = PathBuf::from(&self.program);
+        anyhow::ensure!(
+            !self.program.is_empty()
+                && !program_path.is_absolute()
+                && !self.program.contains(':')
+                && !self.program.split(['/', '\\']).any(|seg| seg == ".."),
+            "unsafe program in Rez bundle metadata: {}",
+            self.program
+        );
+        let mut req = vx_runtime::RezBundleRequest::new(
+            repo_path,
+            self.requirements.clone(),
+            self.platform.clone(),
+            self.architecture.clone(),
+            program_path,
+        )
+        .with_program_args(self.program_args.clone())
+        .with_integrity_urls(self.checksum_url.clone(), self.index_url.clone());
+        if let Some(ref req_pkg) = self.required_package_path {
+            req = req.with_required_package_path(req_pkg);
+        }
+        Ok(req)
+    }
+}
+
 /// Context for using a bundled tool
 #[derive(Debug, Clone)]
 pub struct BundleContext {
@@ -31,8 +104,12 @@ pub struct BundleContext {
     pub tool_name: String,
     /// Tool version
     pub version: String,
+    /// Resolved platform tool root directory inside the bundle
+    pub tool_root: PathBuf,
     /// Full path to executable
     pub executable: PathBuf,
+    /// Optional relocatable Rez activation request rooted at `tool_root`
+    pub rez_request: Option<vx_runtime::RezBundleRequest>,
 }
 
 /// Bundle manifest containing metadata about the bundled environment
@@ -75,6 +152,9 @@ pub struct BundledToolInfo {
     /// Portable Rez source identity hash when bundled from a Rez source
     #[serde(default)]
     pub rez_source_id: Option<String>,
+    /// Platform-specific relocatable Rez activation metadata
+    #[serde(default)]
+    pub platform_rez: HashMap<String, BundledRezMetadata>,
 }
 
 impl BundledToolInfo {
@@ -154,6 +234,18 @@ fn is_safe_relative_bundle_path(rel: &str) -> bool {
     path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+/// Resolve a safe relative subdirectory under `base`, allowing `""` or `"."` to mean `base`.
+fn resolve_safe_subdir(base: &std::path::Path, rel: &str) -> anyhow::Result<PathBuf> {
+    if rel.is_empty() || rel == "." {
+        return Ok(base.to_path_buf());
+    }
+    anyhow::ensure!(
+        is_safe_relative_bundle_path(rel),
+        "unsafe relative bundle path: {rel}"
+    );
+    Ok(base.join(rel))
+}
+
 /// Load bundle manifest from the project
 fn load_bundle_manifest(project_root: &std::path::Path) -> Option<BundleManifest> {
     let manifest_path = project_root
@@ -207,7 +299,10 @@ fn get_bundle_tool_path(
             );
             return None;
         }
-        let candidate = bundle_dir.join(rel_path);
+        let candidate = rel_path
+            .split(['/', '\\'])
+            .filter(|seg| !seg.is_empty())
+            .fold(bundle_dir, |acc, seg| acc.join(seg));
         return candidate.is_dir().then_some(candidate);
     }
 
@@ -283,16 +378,22 @@ fn find_exe_in_dir(base: &std::path::Path, exe_names: &[String]) -> Option<PathB
     None
 }
 
-/// Find executable in bundle for a tool
+fn join_relative_path(base: &std::path::Path, rel: &str) -> PathBuf {
+    rel.split('/')
+        .filter(|seg| !seg.is_empty())
+        .fold(base.to_path_buf(), |acc, seg| acc.join(seg))
+}
+
+/// Find executable and resolved tool root in bundle for a tool.
 ///
-/// Returns the full path to the executable if found in the bundle.
+/// Returns `(tool_root, executable)` if found in the bundle.
 fn find_bundle_executable(
     project_root: &std::path::Path,
     manifest: &BundleManifest,
     bundle_entry_name: &str,
     bundled_tool: &BundledToolInfo,
     exe_name: &str,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, PathBuf)> {
     let bundle_tool_path =
         get_bundle_tool_path(project_root, manifest, bundle_entry_name, bundled_tool)?;
     let exe_names = candidate_exe_names(exe_name);
@@ -300,13 +401,9 @@ fn find_bundle_executable(
     // 1. Common top-level executable directories (including rustup cargo/bin and go/bin).
     let search_paths = ["bin", "Scripts", "cargo/bin", "go/bin", ""];
     for search_path in &search_paths {
-        let base = if search_path.is_empty() {
-            bundle_tool_path.clone()
-        } else {
-            bundle_tool_path.join(search_path)
-        };
+        let base = join_relative_path(&bundle_tool_path, search_path);
         if let Some(found) = find_exe_in_dir(&base, &exe_names) {
-            return Some(found);
+            return Some((bundle_tool_path, found));
         }
     }
 
@@ -316,13 +413,9 @@ fn find_bundle_executable(
         .join(&bundled_tool.version);
     if rez_root.is_dir() {
         for search_path in ["bin", "Scripts", "payload/bin", "payload", ""] {
-            let base = if search_path.is_empty() {
-                rez_root.clone()
-            } else {
-                rez_root.join(search_path)
-            };
+            let base = join_relative_path(&rez_root, search_path);
             if let Some(found) = find_exe_in_dir(&base, &exe_names) {
-                return Some(found);
+                return Some((bundle_tool_path, found));
             }
         }
     }
@@ -333,13 +426,9 @@ fn find_bundle_executable(
             let path = entry.path();
             if path.is_dir() {
                 for search_path in ["bin", "Scripts", "cargo/bin", "go/bin", ""] {
-                    let base = if search_path.is_empty() {
-                        path.clone()
-                    } else {
-                        path.join(search_path)
-                    };
+                    let base = join_relative_path(&path, search_path);
                     if let Some(found) = find_exe_in_dir(&base, &exe_names) {
-                        return Some(found);
+                        return Some((bundle_tool_path, found));
                     }
                 }
             }
@@ -359,37 +448,100 @@ fn bundled_parent_entry(tool_name: &str) -> Option<&'static str> {
     }
 }
 
-/// Derive the relocated bundle tool root directory from a resolved executable path.
-fn derive_bundle_tool_root(
-    executable: &std::path::Path,
-    project_root: &std::path::Path,
-) -> Option<PathBuf> {
-    let store_root = project_root
-        .join(PROJECT_VX_DIR)
-        .join(BUNDLE_DIR)
-        .join("store");
-    let rel = executable.strip_prefix(&store_root).ok()?;
-    let parts: Vec<_> = rel.components().collect();
-    // v2 layout: store/{tool}/{version}/{platform}/...
-    if parts.len() >= 4 {
-        let mut root = store_root.clone();
-        root.push(parts[0]);
-        root.push(parts[1]);
-        root.push(parts[2]);
-        if root.is_dir() {
-            return Some(root);
-        }
+/// Check whether a bundled version satisfies a project version requirement.
+fn bundle_version_matches(bundled_version: &str, version_req: &str) -> bool {
+    let req = version_req.trim();
+    if req.is_empty() || req == "latest" || req == "*" || bundled_version == req {
+        return true;
     }
-    // v1 layout: store/{tool}/{version}/...
-    if parts.len() >= 3 {
-        let mut root = store_root;
-        root.push(parts[0]);
-        root.push(parts[1]);
-        if root.is_dir() {
-            return Some(root);
+    bundled_version.starts_with(&format!("{req}."))
+}
+
+/// Resolve the Go root directory inside a relocated bundle tool root.
+/// Supports both flat (`tool_root/bin/go`) and nested (`tool_root/go/bin/go`) layouts.
+fn resolve_bundle_go_root(tool_root: &std::path::Path) -> Option<PathBuf> {
+    [tool_root.to_path_buf(), tool_root.join("go")]
+        .into_iter()
+        .find(|candidate| {
+            candidate.join("bin").is_dir()
+                && (candidate.join("VERSION").is_file() || candidate.join("src").is_dir())
+        })
+}
+
+/// Compute relocated toolchain environment overrides (`CARGO_HOME`, `RUSTUP_HOME`, `GOROOT`)
+/// scoped strictly to `bundle.tool_root` so host caches never leak into isolated execution.
+pub fn bundle_env_overrides(bundle: &BundleContext) -> HashMap<String, String> {
+    let mut overrides = HashMap::new();
+    let cargo_dir = bundle.tool_root.join("cargo");
+    let rustup_dir = bundle.tool_root.join("rustup");
+    if cargo_dir.is_dir() && rustup_dir.is_dir() {
+        overrides.insert("CARGO_HOME".to_string(), cargo_dir.display().to_string());
+        overrides.insert("RUSTUP_HOME".to_string(), rustup_dir.display().to_string());
+    }
+    if matches!(bundle.tool_name.as_str(), "go" | "gofmt")
+        && let Some(go_root) = resolve_bundle_go_root(&bundle.tool_root)
+    {
+        overrides.insert("GOROOT".to_string(), go_root.display().to_string());
+    }
+    overrides
+}
+
+/// Resolve a relative program name against `PATH` in `env`.
+fn resolve_program_in_env(
+    program: &std::path::Path,
+    env: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    if program.is_absolute() {
+        return program.is_file().then(|| program.to_path_buf());
+    }
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let path_var = env
+        .iter()
+        .find(|(k, _)| {
+            if cfg!(windows) {
+                k.eq_ignore_ascii_case("PATH")
+            } else {
+                k.as_str() == "PATH"
+            }
+        })
+        .map(|(_, v)| v.as_str())?;
+    let exe_str = program.to_string_lossy();
+    let exe_names = if program.extension().is_some() {
+        vec![exe_str.to_string()]
+    } else {
+        candidate_exe_names(&exe_str)
+    };
+    for dir in path_var.split(sep).filter(|d| !d.is_empty()) {
+        if let Some(found) = find_exe_in_dir(std::path::Path::new(dir), &exe_names) {
+            return Some(found);
         }
     }
     None
+}
+
+/// Apply bundle PATH, relocated toolchain env vars, and optional Rez `package.py` activation.
+pub async fn activate_bundle_environment(
+    bundle: &BundleContext,
+    mut base_env: HashMap<String, String>,
+) -> Result<HashMap<String, String>> {
+    if let Some(bin_dir) = bundle.executable.parent() {
+        let current_path = base_env.get("PATH").cloned().unwrap_or_default();
+        let new_path = vx_paths::prepend_to_path(&current_path, &[bin_dir.display().to_string()]);
+        base_env.insert("PATH".to_string(), new_path);
+    }
+    for (k, v) in bundle_env_overrides(bundle) {
+        base_env.insert(k, v);
+    }
+    if let Some(ref req) = bundle.rez_request {
+        base_env =
+            vx_runtime::manifest_runtime::activate_rez_bundles(std::slice::from_ref(req), base_env)
+                .await
+                .map_err(|e| ExecuteError::BundleExecutionFailed {
+                    tool: bundle.tool_name.clone(),
+                    reason: format!("Rez activation failed: {e}"),
+                })?;
+    }
+    Ok(base_env)
 }
 
 /// Try to get bundle context for offline execution
@@ -399,6 +551,25 @@ fn derive_bundle_tool_root(
 /// 2. Bundle exists in the project
 /// 3. The requested tool (or its bundled parent package) is available in the bundle
 pub fn try_get_bundle_context(tool_name: &str, force_offline: bool) -> Option<BundleContext> {
+    try_get_bundle_context_for_exe(tool_name, tool_name, None, force_offline)
+}
+
+/// Resolve a project bundle context for `tool_name` matching `version_req`, using `exe_name`
+/// to locate the executable inside the bundle (used by `vx run` / `vx dev` / `vx dev --export`).
+pub fn try_get_bundle_context_for_version(
+    tool_name: &str,
+    exe_name: &str,
+    version_req: &str,
+) -> Option<BundleContext> {
+    try_get_bundle_context_for_exe(tool_name, exe_name, Some(version_req), true)
+}
+
+fn try_get_bundle_context_for_exe(
+    tool_name: &str,
+    exe_name: &str,
+    version_req: Option<&str>,
+    force_offline: bool,
+) -> Option<BundleContext> {
     // Check if we should use bundle
     if !force_offline && is_online() {
         return None;
@@ -423,9 +594,32 @@ pub fn try_get_bundle_context(tool_name: &str, force_offline: bool) -> Option<Bu
         return None;
     };
 
+    if let Some(req) = version_req
+        && !bundle_version_matches(&bundled_tool.version, req)
+    {
+        return None;
+    }
+
     // Find executable inside the resolved platform bundle directory.
-    let executable =
-        find_bundle_executable(project_root, &manifest, entry_name, bundled_tool, tool_name)?;
+    let (tool_root, executable) =
+        find_bundle_executable(project_root, &manifest, entry_name, bundled_tool, exe_name)?;
+
+    // Build relocatable Rez activation request when metadata is present for this platform.
+    let platform = current_platform();
+    let rez_request = match bundled_tool.platform_rez.get(&platform) {
+        Some(meta) => match meta.to_request(&tool_root) {
+            Ok(req) => Some(req),
+            Err(err) => {
+                tracing::warn!(
+                    "Rejecting invalid Rez metadata in bundle for '{}' [{}]: {err}",
+                    tool_name,
+                    platform
+                );
+                return None;
+            }
+        },
+        None => None,
+    };
 
     info!(
         "Using bundled {} {} (offline mode)",
@@ -436,7 +630,9 @@ pub fn try_get_bundle_context(tool_name: &str, force_offline: bool) -> Option<Bu
         project_root: project_root.to_path_buf(),
         tool_name: tool_name.to_string(),
         version: bundled_tool.version.clone(),
+        tool_root,
         executable,
+        rez_request,
     })
 }
 
@@ -452,11 +648,20 @@ pub async fn execute_bundle(bundle: &BundleContext, args: &[String]) -> Result<i
         bundle.executable.display()
     );
 
+    let (executable, prefix_args, activated_env) = if let Some(ref req) = bundle.rez_request {
+        let base_env: HashMap<String, String> = std::env::vars().collect();
+        let env = activate_bundle_environment(bundle, base_env).await?;
+        let exe =
+            resolve_program_in_env(&req.program, &env).unwrap_or_else(|| bundle.executable.clone());
+        (exe, req.program_args.clone(), Some(env))
+    } else {
+        (bundle.executable.clone(), Vec::new(), None)
+    };
+
     // On Windows, .cmd and .bat files need to be executed via cmd.exe
     #[cfg(windows)]
     let mut cmd = {
-        let ext = bundle
-            .executable
+        let ext = executable
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("")
@@ -464,39 +669,34 @@ pub async fn execute_bundle(bundle: &BundleContext, args: &[String]) -> Result<i
 
         if ext == "cmd" || ext == "bat" {
             let mut c = Command::new("cmd.exe");
-            c.arg("/c").arg(&bundle.executable);
+            c.arg("/c").arg(&executable);
             c
         } else {
-            Command::new(&bundle.executable)
+            Command::new(&executable)
         }
     };
 
     #[cfg(not(windows))]
-    let mut cmd = Command::new(&bundle.executable);
+    let mut cmd = Command::new(&executable);
 
+    cmd.args(&prefix_args);
     cmd.args(args);
 
-    // Set up environment with bundle bin directories in PATH
-    let bundle_bin = bundle.executable.parent().map(|p| p.to_path_buf());
-    if let Some(bin_dir) = bundle_bin {
-        let current_path = std::env::var("PATH").unwrap_or_default();
-        let new_path = vx_paths::prepend_to_path(&current_path, &[bin_dir.display().to_string()]);
-        cmd.env("PATH", new_path);
-    }
-
-    // Scope relocated toolchain homes to the bundle so host caches never leak in.
-    if let Some(tool_root) = derive_bundle_tool_root(&bundle.executable, &bundle.project_root) {
-        let cargo_dir = tool_root.join("cargo");
-        let rustup_dir = tool_root.join("rustup");
-        if cargo_dir.is_dir() && rustup_dir.is_dir() {
-            cmd.env("CARGO_HOME", cargo_dir);
-            cmd.env("RUSTUP_HOME", rustup_dir);
+    if let Some(env) = activated_env {
+        cmd.env_clear();
+        cmd.envs(env);
+    } else {
+        // Set up environment with bundle bin directories in PATH
+        if let Some(bin_dir) = executable.parent() {
+            let current_path = std::env::var("PATH").unwrap_or_default();
+            let new_path =
+                vx_paths::prepend_to_path(&current_path, &[bin_dir.display().to_string()]);
+            cmd.env("PATH", new_path);
         }
-        if matches!(bundle.tool_name.as_str(), "go" | "gofmt")
-            && tool_root.join("bin").is_dir()
-            && (tool_root.join("VERSION").is_file() || tool_root.join("src").is_dir())
-        {
-            cmd.env("GOROOT", &tool_root);
+
+        // Scope relocated toolchain homes to the bundle so host caches never leak in.
+        for (key, value) in bundle_env_overrides(bundle) {
+            cmd.env(key, value);
         }
     }
 
