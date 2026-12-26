@@ -25,18 +25,57 @@ use vx_runtime::{ProviderRegistry, Runtime, RuntimeContext};
 use vx_starlark::{RuntimeMeta, global_registry};
 
 /// Resolve a project-local bundle context for `tool` matching `version`,
-/// using the owning runtime's executable name when available.
+/// using the owning runtime's executable name when available and validating
+/// active explicit Rez source identity before accepting the bundle entry.
 pub fn resolve_project_bundle(
     registry: &ProviderRegistry,
     tool: &str,
     version: &str,
 ) -> Option<vx_resolver::BundleContext> {
+    let active_rez = match crate::registry::active_rez_source_for_tool(tool) {
+        Some(Ok(source)) => Some(source),
+        Some(Err(err)) => {
+            tracing::warn!("Rejecting bundle for '{tool}' due to invalid Rez source config: {err}");
+            return None;
+        }
+        None => None,
+    };
+
     let exe_name = registry
         .get_runtime(tool)
         .map(|rt| rt.executable_name().to_string())
         .unwrap_or_else(|| tool.to_string());
-    vx_resolver::try_get_bundle_context_for_version(tool, &exe_name, version)
-        .or_else(|| vx_resolver::try_get_bundle_context_for_version(tool, tool, version))
+    let ctx = vx_resolver::try_get_bundle_context_for_version(tool, &exe_name, version)
+        .or_else(|| vx_resolver::try_get_bundle_context_for_version(tool, tool, version))?;
+
+    match active_rez {
+        Some(rez_source) => {
+            if ctx.source.as_deref() != Some(rez_source.source_id.as_str())
+                || ctx.rez_source_id.as_deref() != Some(rez_source.identity_hash.as_str())
+            {
+                tracing::warn!(
+                    "Rejecting bundle for '{tool}@{}': active Rez source is '{}' (id={}), bundle has {:?} (id={:?})",
+                    ctx.version,
+                    rez_source.source_id,
+                    rez_source.identity_hash,
+                    ctx.source,
+                    ctx.rez_source_id
+                );
+                return None;
+            }
+        }
+        None => {
+            if let Some(ref bundled_id) = ctx.rez_source_id {
+                tracing::warn!(
+                    "Rejecting bundle for '{tool}@{}': bundle is locked to explicit Rez source id '{bundled_id}', which is not configured",
+                    ctx.version
+                );
+                return None;
+            }
+        }
+    }
+
+    Some(ctx)
 }
 
 /// Collect relocated toolchain environment overrides (`CARGO_HOME`, `RUSTUP_HOME`, `GOROOT`)

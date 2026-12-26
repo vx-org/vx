@@ -104,6 +104,14 @@ pub struct BundleContext {
     pub tool_name: String,
     /// Tool version
     pub version: String,
+    /// Portable source identity recorded in the bundle manifest
+    pub source: Option<String>,
+    /// Portable Rez source identity hash when bundled from a Rez source
+    pub rez_source_id: Option<String>,
+    /// Immutable Rez build/release tag when bundled from a Rez source
+    pub rez_build: Option<String>,
+    /// Locked/verified artifact SHA-256 checksum (`sha256:<hex>`)
+    pub checksum: Option<String>,
     /// Resolved platform tool root directory inside the bundle
     pub tool_root: PathBuf,
     /// Full path to executable
@@ -137,6 +145,9 @@ pub struct BundledToolInfo {
     /// Legacy path (for v1 manifests)
     #[serde(default)]
     pub path: String,
+    /// Portable source identity (never a machine-local store path)
+    #[serde(default)]
+    pub source: Option<String>,
     /// Platform-specific paths (for v2 manifests)
     #[serde(default)]
     pub platform_paths: HashMap<String, String>,
@@ -564,6 +575,137 @@ pub fn try_get_bundle_context_for_version(
     try_get_bundle_context_for_exe(tool_name, exe_name, Some(version_req), true)
 }
 
+fn normalize_sha256_str(value: &str) -> Option<String> {
+    let hex = value.strip_prefix("sha256:").unwrap_or(value).trim();
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("sha256:{}", hex.to_ascii_lowercase()))
+}
+
+fn validate_bundle_against_lock(
+    project_root: &std::path::Path,
+    entry_name: &str,
+    tool_name: &str,
+    bundled: &BundledToolInfo,
+) -> std::result::Result<(), String> {
+    let lock_path = project_root.join(vx_paths::project::LOCK_FILE_NAME);
+    if !lock_path.exists() {
+        return Ok(());
+    }
+    let lockfile = crate::LockFile::load(&lock_path)
+        .map_err(|e| format!("failed to parse {}: {e}", lock_path.display()))?;
+    let Some(locked) = lockfile
+        .get_tool(entry_name)
+        .or_else(|| lockfile.get_tool(tool_name))
+    else {
+        return Ok(());
+    };
+
+    if bundled.version != locked.version {
+        return Err(format!(
+            "version mismatch for '{tool_name}': bundle has '{}', vx.lock expects '{}'",
+            bundled.version, locked.version
+        ));
+    }
+
+    let locked_rez_id = locked.metadata.get("rez_source_id").map(String::as_str);
+    match locked_rez_id {
+        Some(expected_id) => {
+            if bundled.rez_source_id.as_deref() != Some(expected_id) {
+                return Err(format!(
+                    "rez_source_id mismatch for '{tool_name}': bundle has {:?}, vx.lock expects '{expected_id}'",
+                    bundled.rez_source_id
+                ));
+            }
+            if bundled.source.as_deref() != Some(locked.source.as_str()) {
+                return Err(format!(
+                    "source mismatch for '{tool_name}': bundle has {:?}, vx.lock expects '{}'",
+                    bundled.source, locked.source
+                ));
+            }
+        }
+        None => {
+            if bundled.rez_source_id.is_some() {
+                return Err(format!(
+                    "unexpected rez_source_id {:?} for '{tool_name}': vx.lock expects non-Rez source '{}'",
+                    bundled.rez_source_id, locked.source
+                ));
+            }
+            if !locked.source.is_empty()
+                && let Some(ref bundled_source) = bundled.source
+                && bundled_source != &locked.source
+            {
+                return Err(format!(
+                    "source mismatch for '{tool_name}': bundle has '{bundled_source}', vx.lock expects '{}'",
+                    locked.source
+                ));
+            }
+        }
+    }
+
+    let locked_build = locked.metadata.get("rez_build").map(String::as_str);
+    if bundled.rez_build.as_deref() != locked_build {
+        return Err(format!(
+            "rez_build mismatch for '{tool_name}': bundle has {:?}, vx.lock expects {:?}",
+            bundled.rez_build, locked_build
+        ));
+    }
+
+    if let Some(locked_checksum) = locked.checksum.as_deref() {
+        let expected = normalize_sha256_str(locked_checksum).ok_or_else(|| {
+            format!("invalid checksum in vx.lock for '{tool_name}': {locked_checksum}")
+        })?;
+        let actual = bundled
+            .checksum
+            .as_deref()
+            .and_then(normalize_sha256_str)
+            .ok_or_else(|| {
+                format!(
+                    "bundle missing or invalid checksum for '{tool_name}'; vx.lock expects {expected}"
+                )
+            })?;
+        if actual != expected {
+            return Err(format!(
+                "checksum mismatch for '{tool_name}': bundle has {actual}, vx.lock expects {expected}"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn verify_rez_receipt_checksum(
+    tool_root: &std::path::Path,
+    expected_checksum: Option<&str>,
+) -> std::result::Result<(), String> {
+    let receipt_path =
+        tool_root.join(vx_runtime::manifest_runtime::integrity::REZ_ARTIFACT_RECEIPT_FILE);
+    if !receipt_path.is_file() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&receipt_path)
+        .map_err(|e| format!("failed to read {}: {e}", receipt_path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse {}: {e}", receipt_path.display()))?;
+    let receipt_norm = match value.get("sha256").and_then(|v| v.as_str()) {
+        Some(s) => Some(
+            normalize_sha256_str(s)
+                .ok_or_else(|| format!("invalid sha256 in {}: {s}", receipt_path.display()))?,
+        ),
+        None => None,
+    };
+    if let (Some(expected), Some(receipt_sha)) = (expected_checksum, receipt_norm) {
+        let expected_norm = normalize_sha256_str(expected)
+            .ok_or_else(|| format!("invalid checksum in bundle manifest: {expected}"))?;
+        if expected_norm != receipt_sha {
+            return Err(format!(
+                "receipt checksum mismatch at {}: expected {expected_norm}, found {receipt_sha}",
+                receipt_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn try_get_bundle_context_for_exe(
     tool_name: &str,
     exe_name: &str,
@@ -600,9 +742,23 @@ fn try_get_bundle_context_for_exe(
         return None;
     }
 
+    // Fail closed when vx.lock exists and disagrees with the bundled tool identity.
+    if let Err(err) =
+        validate_bundle_against_lock(project_root, entry_name, tool_name, bundled_tool)
+    {
+        tracing::warn!("Rejecting mismatched bundle entry for '{tool_name}': {err}");
+        return None;
+    }
+
     // Find executable inside the resolved platform bundle directory.
     let (tool_root, executable) =
         find_bundle_executable(project_root, &manifest, entry_name, bundled_tool, exe_name)?;
+
+    // Verify Rez artifact receipt against bundle manifest checksum when present.
+    if let Err(err) = verify_rez_receipt_checksum(&tool_root, bundled_tool.checksum.as_deref()) {
+        tracing::warn!("Rejecting tampered bundle receipt for '{tool_name}': {err}");
+        return None;
+    }
 
     // Build relocatable Rez activation request when metadata is present for this platform.
     let platform = current_platform();
@@ -630,6 +786,10 @@ fn try_get_bundle_context_for_exe(
         project_root: project_root.to_path_buf(),
         tool_name: tool_name.to_string(),
         version: bundled_tool.version.clone(),
+        source: bundled_tool.source.clone(),
+        rez_source_id: bundled_tool.rez_source_id.clone(),
+        rez_build: bundled_tool.rez_build.clone(),
+        checksum: bundled_tool.checksum.clone(),
         tool_root,
         executable,
         rez_request,

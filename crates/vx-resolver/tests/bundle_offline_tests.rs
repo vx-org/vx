@@ -494,3 +494,90 @@ fn rejects_unsafe_rez_metadata_and_checks_version_matching() {
     assert!(try_get_bundle_context_for_version("demo", "demo", "latest").is_some());
     assert!(try_get_bundle_context_for_version("demo", "demo", "3.11").is_none());
 }
+
+#[test]
+fn rejects_mismatched_lock_identity_and_tampered_receipt_on_activation() {
+    let _lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = TempDir::new().unwrap();
+    let platform = current_platform();
+    let tool_root = temp
+        .path()
+        .join(".vx/bundle/store/python/3.7.17")
+        .join(&platform);
+    let exe_name = if cfg!(windows) {
+        "python.cmd"
+    } else {
+        "python"
+    };
+    write_echo_script(&tool_root.join("bin").join(exe_name), "source-a");
+    let sha_a = "1111111111111111111111111111111111111111111111111111111111111111";
+    let sha_b = "2222222222222222222222222222222222222222222222222222222222222222";
+    fs::write(
+        tool_root.join(".vx-rez-artifact.json"),
+        serde_json::json!({ "sha256": sha_a }).to_string(),
+    )
+    .unwrap();
+
+    let manifest = serde_json::json!({
+        "version": 2,
+        "platforms": [platform],
+        "tools": {
+            "python": {
+                "version": "3.7.17",
+                "source": "rez:source-a",
+                "rez_source_id": "aaaaaaaaaaaaaaaa",
+                "rez_build": "py-3.7.17-a.1",
+                "checksum": format!("sha256:{sha_a}"),
+                "platform_paths": {
+                    current_platform(): format!("store/python/3.7.17/{}", current_platform())
+                }
+            }
+        }
+    });
+    write_project_with_manifest(temp.path(), &manifest.to_string());
+
+    // Matching vx.lock accepts activation.
+    let mut matching_lock = vx_resolver::LockFile::new();
+    matching_lock.lock_tool(
+        "python".to_string(),
+        vx_resolver::LockedTool::new("3.7.17", "rez:source-a")
+            .with_checksum(format!("sha256:{sha_a}"))
+            .with_metadata("rez_source_id", "aaaaaaaaaaaaaaaa")
+            .with_metadata("rez_build", "py-3.7.17-a.1"),
+    );
+    matching_lock.save(temp.path().join("vx.lock")).unwrap();
+    let _guard = CwdGuard::enter(temp.path());
+    let ctx = try_get_bundle_context("python", true).expect("matching lock must activate");
+    assert_eq!(ctx.rez_source_id.as_deref(), Some("aaaaaaaaaaaaaaaa"));
+
+    // Same version, different Rez source B in vx.lock must fail closed.
+    let mut wrong_source_lock = vx_resolver::LockFile::new();
+    wrong_source_lock.lock_tool(
+        "python".to_string(),
+        vx_resolver::LockedTool::new("3.7.17", "rez:source-b")
+            .with_checksum(format!("sha256:{sha_b}"))
+            .with_metadata("rez_source_id", "bbbbbbbbbbbbbbbb")
+            .with_metadata("rez_build", "py-3.7.17-b.1"),
+    );
+    wrong_source_lock.save(temp.path().join("vx.lock")).unwrap();
+    assert!(
+        try_get_bundle_context("python", true).is_none(),
+        "mismatched same-version Rez source must be rejected"
+    );
+    assert!(
+        try_get_bundle_context_for_version("python", "python", "3.7.17").is_none(),
+        "versioned activation must also reject mismatched Rez source"
+    );
+
+    // Matching lock but tampered receipt checksum must fail closed.
+    matching_lock.save(temp.path().join("vx.lock")).unwrap();
+    fs::write(
+        tool_root.join(".vx-rez-artifact.json"),
+        serde_json::json!({ "sha256": sha_b }).to_string(),
+    )
+    .unwrap();
+    assert!(
+        try_get_bundle_context("python", true).is_none(),
+        "tampered .vx-rez-artifact.json must be rejected"
+    );
+}

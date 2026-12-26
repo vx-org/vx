@@ -926,3 +926,671 @@ async fn create_export_import_preserves_safe_relative_symlinks() {
         PathBuf::from("real")
     );
 }
+
+#[tokio::test]
+async fn export_fails_closed_when_lock_missing_tool_or_drifted_and_filters_platform_rez() {
+    let _guard_lock = ENV_LOCK.lock().await;
+    let temp = TempDir::new().unwrap();
+    let vx_home = temp.path().join("vx-home");
+    let store_dir = vx_home.join("store");
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+
+    let source_a = write_rez_project(
+        &project,
+        &project.join("src-a"),
+        "file:./src-a",
+        "py-3.7.17-a.1",
+    );
+    let sha_a = "4444444444444444444444444444444444444444444444444444444444444444";
+    write_rez_store_payload(
+        &store_dir,
+        &source_a.store_name,
+        "3.7.17",
+        "SOURCE-A",
+        Some(sha_a),
+    );
+    let locked_a = LockedTool::new("3.7.17", &source_a.source_id)
+        .with_resolved_from("3.7.17")
+        .with_checksum(format!("sha256:{sha_a}"))
+        .with_metadata("rez_source_id", &source_a.identity_hash)
+        .with_metadata("rez_build", "py-3.7.17-a.1");
+    write_lockfile(&project, "python", locked_a.clone());
+
+    let _env = EnvGuard::enter(&project, &vx_home);
+    let (registry, ctx) = dummy_context();
+    handle_create(&registry, &ctx, None, false).await.unwrap();
+
+    // Case 1: vx.lock adds a second tool not present in the bundle -> export must fail closed.
+    let mut expanded_lock = LockFile::new();
+    expanded_lock.lock_tool("python".to_string(), locked_a.clone());
+    expanded_lock.lock_tool("go".to_string(), LockedTool::new("1.25.3", "go.dev"));
+    expanded_lock.save(project.join("vx.lock")).unwrap();
+    let err = handle_export(
+        Some(temp.path().join("missing-tool.tar.gz")),
+        None,
+        None,
+        false,
+    )
+    .await
+    .expect_err("export must fail when vx.lock contains a tool missing from bundle");
+    assert!(err.to_string().contains("go"));
+
+    // Case 2: vx.lock switches same-version tool to source B -> export must fail closed.
+    let source_b = RezSourceInfo::resolve(
+        "python",
+        "file:./src-b",
+        None,
+        Some("py-3.7.17-b.1"),
+        &BTreeMap::new(),
+        None,
+        Some(&project),
+        true,
+    )
+    .unwrap();
+    write_lockfile(
+        &project,
+        "python",
+        LockedTool::new("3.7.17", &source_b.source_id)
+            .with_resolved_from("3.7.17")
+            .with_metadata("rez_source_id", &source_b.identity_hash)
+            .with_metadata("rez_build", "py-3.7.17-b.1"),
+    );
+    assert!(
+        handle_export(Some(temp.path().join("drift.tar.gz")), None, None, false)
+            .await
+            .is_err(),
+        "export must fail when bundle drifts from vx.lock source/build"
+    );
+
+    // Case 3: Restore matching lock, remove platform_digests from v2 manifest -> export must fail closed.
+    write_lockfile(&project, "python", locked_a);
+    let manifest_path = project.join(".vx/bundle/manifest.json");
+    let orig_raw = fs::read_to_string(&manifest_path).unwrap();
+    let mut stripped: serde_json::Value = serde_json::from_str(&orig_raw).unwrap();
+    stripped["tools"]["python"]["platform_digests"] = serde_json::json!({});
+    fs::write(&manifest_path, stripped.to_string()).unwrap();
+    assert!(
+        handle_export(
+            Some(temp.path().join("no-digest.tar.gz")),
+            None,
+            None,
+            false
+        )
+        .await
+        .is_err(),
+        "export must reject v2 manifest missing platform_digests"
+    );
+
+    // Case 4: Verify platform_rez is filtered to only exported platforms.
+    let other_plat = if cfg!(windows) {
+        "linux-x86_64"
+    } else {
+        "windows-x86_64"
+    };
+    let mut multi: serde_json::Value = serde_json::from_str(&orig_raw).unwrap();
+    multi["platforms"] = serde_json::json!([current_platform(), other_plat]);
+    multi["tools"]["python"]["platform_rez"] = serde_json::json!({
+        current_platform(): {
+            "bundle_schema_version": 1,
+            "repository": ".",
+            "requirements": ["python-3.7.17"],
+            "platform": std::env::consts::OS,
+            "architecture": std::env::consts::ARCH,
+            "program": "python"
+        },
+        other_plat: {
+            "bundle_schema_version": 1,
+            "repository": ".",
+            "requirements": ["python-3.7.17"],
+            "platform": "other",
+            "architecture": "x86_64",
+            "program": "python"
+        }
+    });
+    fs::write(&manifest_path, multi.to_string()).unwrap();
+    let filtered_archive = temp.path().join("filtered.tar.gz");
+    handle_export(
+        Some(filtered_archive.clone()),
+        None,
+        Some(vec![current_platform()]),
+        false,
+    )
+    .await
+    .unwrap();
+    let dec = flate2::read::GzDecoder::new(fs::File::open(&filtered_archive).unwrap());
+    let mut archive = tar::Archive::new(dec);
+    let mut exported_manifest_json = String::new();
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if entry.path().unwrap().to_string_lossy() == BUNDLE_MANIFEST {
+            std::io::Read::read_to_string(&mut entry, &mut exported_manifest_json).unwrap();
+            break;
+        }
+    }
+    let exported: serde_json::Value = serde_json::from_str(&exported_manifest_json).unwrap();
+    let rez_keys: Vec<&str> = exported["tools"]["python"]["platform_rez"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(rez_keys, vec![current_platform().as_str()]);
+}
+
+#[tokio::test]
+async fn import_rejects_missing_v2_platform_digests_and_tampered_rez_receipt() {
+    let _guard_lock = ENV_LOCK.lock().await;
+    let temp = TempDir::new().unwrap();
+    let vx_home = temp.path().join("vx-home");
+    let store_dir = vx_home.join("store");
+    let project_a = temp.path().join("project-a");
+    let project_b = temp.path().join("project-b");
+    fs::create_dir_all(&project_a).unwrap();
+    fs::create_dir_all(&project_b).unwrap();
+
+    let source_a = write_rez_project(
+        &project_a,
+        &project_a.join("src-a"),
+        "file:./src-a",
+        "py-3.7.17-a.1",
+    );
+    let sha_a = "5555555555555555555555555555555555555555555555555555555555555555";
+    let sha_bad = "6666666666666666666666666666666666666666666666666666666666666666";
+    write_rez_store_payload(
+        &store_dir,
+        &source_a.store_name,
+        "3.7.17",
+        "SOURCE-A",
+        Some(sha_a),
+    );
+    write_lockfile(
+        &project_a,
+        "python",
+        LockedTool::new("3.7.17", &source_a.source_id)
+            .with_resolved_from("3.7.17")
+            .with_checksum(format!("sha256:{sha_a}"))
+            .with_metadata("rez_source_id", &source_a.identity_hash)
+            .with_metadata("rez_build", "py-3.7.17-a.1"),
+    );
+
+    let archive = temp.path().join("ok.tar.gz");
+    {
+        let _env = EnvGuard::enter(&project_a, &vx_home);
+        let (registry, ctx) = dummy_context();
+        handle_create(&registry, &ctx, None, false).await.unwrap();
+        handle_export(Some(archive.clone()), None, None, false)
+            .await
+            .unwrap();
+    }
+
+    // Build archive missing platform_digests in v2 manifest.
+    let no_digest_archive = temp.path().join("no-digest.tar.gz");
+    {
+        let dec = flate2::read::GzDecoder::new(fs::File::open(&archive).unwrap());
+        let mut src = tar::Archive::new(dec);
+        let enc = GzEncoder::new(
+            fs::File::create(&no_digest_archive).unwrap(),
+            Compression::default(),
+        );
+        let mut dst = tar::Builder::new(enc);
+        for entry in src.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_path_buf();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut buf).unwrap();
+            if path.to_string_lossy() == BUNDLE_MANIFEST {
+                let mut v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+                v["tools"]["python"]["platform_digests"] = serde_json::json!({});
+                buf = serde_json::to_vec(&v).unwrap();
+            }
+            let mut h = tar::Header::new_gnu();
+            h.set_size(buf.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            dst.append_data(&mut h, &path, buf.as_slice()).unwrap();
+        }
+        dst.finish().unwrap();
+    }
+
+    // Build archive with matching platform_digests but tampered .vx-rez-artifact.json vs tool.checksum.
+    let bad_receipt_archive = temp.path().join("bad-receipt.tar.gz");
+    {
+        let dec = flate2::read::GzDecoder::new(fs::File::open(&archive).unwrap());
+        let mut src = tar::Archive::new(dec);
+        let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+        for entry in src.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_path_buf();
+            let mut buf = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut buf).unwrap();
+            if path.ends_with(".vx-rez-artifact.json") {
+                buf = serde_json::json!({
+                    "schema_version": 1,
+                    "sha256": sha_bad
+                })
+                .to_string()
+                .into_bytes();
+            }
+            entries.push((path, buf));
+        }
+        // Recompute platform_digests over the tampered tree so only receipt check catches it.
+        let prefix = format!("store/python/3.7.17/{}/", current_platform());
+        let mut files: Vec<(String, &[u8])> = entries
+            .iter()
+            .filter_map(|(p, b)| {
+                let s = p.to_string_lossy().replace('\\', "/");
+                s.strip_prefix(&prefix)
+                    .map(|rel| (rel.to_string(), b.as_slice()))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for (rel, data) in files {
+            hasher.update(b"F\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            hasher.update((data.len() as u64).to_le_bytes());
+            hasher.update(b"\0");
+            hasher.update(data);
+        }
+        let recomputed = format!(
+            "sha256:{}",
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let enc = GzEncoder::new(
+            fs::File::create(&bad_receipt_archive).unwrap(),
+            Compression::default(),
+        );
+        let mut dst = tar::Builder::new(enc);
+        for (path, mut buf) in entries {
+            if path.to_string_lossy() == BUNDLE_MANIFEST {
+                let mut v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+                v["tools"]["python"]["platform_digests"][current_platform()] =
+                    serde_json::Value::String(recomputed.clone());
+                buf = serde_json::to_vec(&v).unwrap();
+            }
+            let mut h = tar::Header::new_gnu();
+            h.set_size(buf.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            dst.append_data(&mut h, &path, buf.as_slice()).unwrap();
+        }
+        dst.finish().unwrap();
+    }
+
+    fs::write(project_b.join("vx.toml"), "[tools]\npython = \"3.7.17\"\n").unwrap();
+    let empty_home = temp.path().join("empty-home");
+    let _env = EnvGuard::enter(&project_b, &empty_home);
+    assert!(
+        handle_import(&no_digest_archive, false, false)
+            .await
+            .is_err(),
+        "import must reject v2 manifest missing platform_digests"
+    );
+    assert!(
+        handle_import(&bad_receipt_archive, false, false)
+            .await
+            .is_err(),
+        "import must reject .vx-rez-artifact.json mismatching tool.checksum"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activation_rejects_same_version_wrong_rez_source_in_run_and_export() {
+    let _guard_lock = ENV_LOCK.lock().await;
+    let temp = TempDir::new().unwrap();
+    let empty_vx_home = temp.path().join("empty-vx-home");
+    fs::create_dir_all(&empty_vx_home).unwrap();
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    let platform = current_platform();
+    let rez_plat = match std::env::consts::OS {
+        "macos" => "osx",
+        other => other,
+    };
+    let rez_arch = match std::env::consts::ARCH {
+        "aarch64" => "arm_64",
+        other => other,
+    };
+
+    let source_a = RezSourceInfo::resolve(
+        "demo",
+        "file:./src-a",
+        None,
+        Some("demo-1.0.0-a.1"),
+        &BTreeMap::new(),
+        None,
+        Some(&project),
+        true,
+    )
+    .unwrap();
+    let source_b = RezSourceInfo::resolve(
+        "demo",
+        "file:./src-b",
+        None,
+        Some("demo-1.0.0-b.1"),
+        &BTreeMap::new(),
+        None,
+        Some(&project),
+        true,
+    )
+    .unwrap();
+
+    // Put Source A in .vx/bundle setting DEMO_ACTIVE_SOURCE=A.
+    let demo_root = project.join(".vx/bundle/store/demo/1.0.0").join(&platform);
+    let demo_pkg = demo_root.join("demo/1.0.0");
+    fs::create_dir_all(demo_pkg.join("bin")).unwrap();
+    fs::write(
+        demo_pkg
+            .join("bin")
+            .join(if cfg!(windows) { "demo.cmd" } else { "demo" }),
+        "echo demo-a",
+    )
+    .unwrap();
+    fs::write(
+        demo_pkg.join("package.py"),
+        "name = \"demo\"\nversion = \"1.0.0\"\n\ndef commands():\n    env.DEMO_ACTIVE_SOURCE = \"A\"\n    env.PATH.prepend(\"{root}/bin\")\n",
+    )
+    .unwrap();
+    fs::create_dir_all(demo_root.join("platform").join(rez_plat)).unwrap();
+    fs::write(
+        demo_root.join("platform").join(rez_plat).join("package.py"),
+        format!("name = \"platform\"\nversion = \"{rez_plat}\"\n"),
+    )
+    .unwrap();
+    fs::create_dir_all(demo_root.join("arch").join(rez_arch)).unwrap();
+    fs::write(
+        demo_root.join("arch").join(rez_arch).join("package.py"),
+        format!("name = \"arch\"\nversion = \"{rez_arch}\"\n"),
+    )
+    .unwrap();
+
+    let manifest = serde_json::json!({
+        "version": 2,
+        "created_at": "2026-12-26T00:00:00Z",
+        "vx_version": "0.9.42",
+        "platform": platform,
+        "platforms": [platform],
+        "total_size": 100,
+        "tools": {
+            "demo": {
+                "version": "1.0.0",
+                "source": source_a.source_id,
+                "rez_source_id": source_a.identity_hash,
+                "rez_build": "demo-1.0.0-a.1",
+                "platform_paths": {
+                    current_platform(): format!("store/demo/1.0.0/{}", current_platform())
+                },
+                "size": 100,
+                "platform_rez": {
+                    current_platform(): {
+                        "bundle_schema_version": 1,
+                        "repository": ".",
+                        "requirements": [
+                            "demo-1.0.0",
+                            format!("platform-{rez_plat}"),
+                            format!("arch-{rez_arch}")
+                        ],
+                        "platform": rez_plat,
+                        "architecture": rez_arch,
+                        "program": "demo"
+                    }
+                }
+            }
+        }
+    });
+    let bundle_dir = project.join(".vx").join(BUNDLE_DIR);
+    fs::create_dir_all(&bundle_dir).unwrap();
+    fs::write(bundle_dir.join(BUNDLE_MANIFEST), manifest.to_string()).unwrap();
+
+    // Configure project vx.toml + vx.lock to expect Source B (same version 1.0.0).
+    fs::create_dir_all(project.join("src-b")).unwrap();
+    fs::write(
+        project.join("vx.toml"),
+        "[tools]\ndemo = \"1.0.0\"\n\n[providers.demo]\nsource = \"file:./src-b\"\nbuild = \"demo-1.0.0-b.1\"\n",
+    )
+    .unwrap();
+    write_lockfile(
+        &project,
+        "demo",
+        LockedTool::new("1.0.0", &source_b.source_id)
+            .with_resolved_from("1.0.0")
+            .with_metadata("rez_source_id", &source_b.identity_hash)
+            .with_metadata("rez_build", "demo-1.0.0-b.1"),
+    );
+
+    let _env = EnvGuard::enter(&project, &empty_vx_home);
+    let registry = ProviderRegistry::new();
+    assert!(
+        vx_cli::commands::tool_paths::resolve_project_bundle(&registry, "demo", "1.0.0").is_none(),
+        "resolve_project_bundle must reject same-version bundle from Source A when Source B is active"
+    );
+    let (_, config) = vx_cli::commands::common::load_config_view_cwd().unwrap();
+    let script_env = vx_cli::commands::dev::build_script_environment(&config).unwrap();
+    assert!(
+        !script_env.contains_key("DEMO_ACTIVE_SOURCE"),
+        "build_script_environment must not activate wrong-source Rez bundle A"
+    );
+    let exported = vx_cli::commands::dev::generate_env_export(
+        &config,
+        vx_cli::commands::dev::ExportFormat::Shell,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !exported.contains("DEMO_ACTIVE_SOURCE"),
+        "generate_env_export must not export wrong-source Rez bundle A"
+    );
+}
+
+#[tokio::test]
+async fn import_handles_foreign_unix_symlinks_and_v1_relative_symlinks() {
+    use sha2::{Digest, Sha256};
+
+    let _guard_lock = ENV_LOCK.lock().await;
+    let temp = TempDir::new().unwrap();
+    let empty_home = temp.path().join("empty-home");
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("vx.toml"), "[tools]\n").unwrap();
+
+    // Build a v2 multi-platform archive containing a foreign Unix platform payload with a safe relative symlink.
+    let foreign_plat = if cfg!(windows) {
+        "linux-x86_64"
+    } else {
+        "darwin-arm64"
+    };
+    let foreign_root = format!("store/symtool/1.0.0/{foreign_plat}");
+    let real_bytes = b"#!/bin/sh\necho ok\n";
+    let mut hasher = Sha256::new();
+    // Sorted order: bin/py (L) then lib/py-real (F)
+    hasher.update(b"L\0bin/py\0../lib/py-real\0");
+    hasher.update(b"F\0lib/py-real\0");
+    hasher.update((real_bytes.len() as u64).to_le_bytes());
+    hasher.update(b"\0");
+    hasher.update(real_bytes);
+    let foreign_digest = format!(
+        "sha256:{}",
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+
+    let foreign_archive = temp.path().join("foreign-sym.tar.gz");
+    {
+        let manifest_json = serde_json::json!({
+            "version": 2,
+            "created_at": "2026-12-26T00:00:00Z",
+            "vx_version": "0.9.42",
+            "platform": foreign_plat,
+            "platforms": [foreign_plat],
+            "total_size": real_bytes.len(),
+            "tools": {
+                "symtool": {
+                    "version": "1.0.0",
+                    "platform_paths": { foreign_plat: foreign_root },
+                    "platform_digests": { foreign_plat: foreign_digest },
+                    "size": real_bytes.len(),
+                    "source": "test"
+                }
+            }
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest_json).unwrap();
+        let enc = GzEncoder::new(
+            fs::File::create(&foreign_archive).unwrap(),
+            Compression::default(),
+        );
+        let mut tar = tar::Builder::new(enc);
+        let mut h_m = tar::Header::new_gnu();
+        h_m.set_size(manifest_bytes.len() as u64);
+        h_m.set_mode(0o644);
+        h_m.set_cksum();
+        tar.append_data(&mut h_m, BUNDLE_MANIFEST, manifest_bytes.as_slice())
+            .unwrap();
+
+        let mut h_f = tar::Header::new_gnu();
+        h_f.set_size(real_bytes.len() as u64);
+        h_f.set_mode(0o755);
+        h_f.set_cksum();
+        tar.append_data(
+            &mut h_f,
+            format!("{foreign_root}/lib/py-real"),
+            real_bytes.as_slice(),
+        )
+        .unwrap();
+
+        let mut h_l = tar::Header::new_gnu();
+        h_l.set_entry_type(tar::EntryType::Symlink);
+        h_l.set_size(0);
+        h_l.set_mode(0o777);
+        h_l.set_cksum();
+        tar.append_link(&mut h_l, format!("{foreign_root}/bin/py"), "../lib/py-real")
+            .unwrap();
+        tar.finish().unwrap();
+    }
+
+    // Build a v1 archive where `bin/python3 -> ../lib/python3-real` must be accepted
+    // (old strip_bundle_tool_prefix stripped `bin` and falsely rejected this link).
+    let v1_archive = temp.path().join("v1-sym.tar.gz");
+    {
+        let manifest_json = serde_json::json!({
+            "version": 1,
+            "created_at": "2026-12-26T00:00:00Z",
+            "vx_version": "0.9.40",
+            "platform": foreign_plat,
+            "tools": {
+                "python": {
+                    "version": "3.12.12",
+                    "path": "store/python/3.12.12",
+                    "size": real_bytes.len(),
+                    "source": "test"
+                }
+            },
+            "total_size": real_bytes.len()
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest_json).unwrap();
+        let enc = GzEncoder::new(
+            fs::File::create(&v1_archive).unwrap(),
+            Compression::default(),
+        );
+        let mut tar = tar::Builder::new(enc);
+        let mut h_m = tar::Header::new_gnu();
+        h_m.set_size(manifest_bytes.len() as u64);
+        h_m.set_mode(0o644);
+        h_m.set_cksum();
+        tar.append_data(&mut h_m, BUNDLE_MANIFEST, manifest_bytes.as_slice())
+            .unwrap();
+
+        let mut h_f = tar::Header::new_gnu();
+        h_f.set_size(real_bytes.len() as u64);
+        h_f.set_mode(0o755);
+        h_f.set_cksum();
+        tar.append_data(
+            &mut h_f,
+            "store/python/3.12.12/lib/python3-real",
+            real_bytes.as_slice(),
+        )
+        .unwrap();
+
+        let mut h_l = tar::Header::new_gnu();
+        h_l.set_entry_type(tar::EntryType::Symlink);
+        h_l.set_size(0);
+        h_l.set_mode(0o777);
+        h_l.set_cksum();
+        tar.append_link(
+            &mut h_l,
+            "store/python/3.12.12/bin/python3",
+            "../lib/python3-real",
+        )
+        .unwrap();
+        tar.finish().unwrap();
+    }
+
+    let _env = EnvGuard::enter(&project, &empty_home);
+    handle_import(&foreign_archive, true, false)
+        .await
+        .expect("foreign Unix platform symlink archive must verify digest cleanly on all hosts");
+    handle_import(&v1_archive, true, false)
+        .await
+        .expect("v1 relative symlink inside bin/ -> ../lib/ must not be falsely rejected");
+}
+
+#[tokio::test]
+async fn update_invalidates_other_platforms_when_identity_changes() {
+    let _guard_lock = ENV_LOCK.lock().await;
+    let temp = TempDir::new().unwrap();
+    let vx_home = temp.path().join("vx-home");
+    let store_dir = vx_home.join("store");
+    let project = temp.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+
+    fs::create_dir_all(store_dir.join("demo/1.0.0")).unwrap();
+    fs::write(store_dir.join("demo/1.0.0/marker.txt"), "v1").unwrap();
+    fs::write(project.join("vx.toml"), "[tools]\ndemo = \"1.0.0\"\n").unwrap();
+    write_lockfile(&project, "demo", LockedTool::new("1.0.0", "local"));
+
+    let _env = EnvGuard::enter(&project, &vx_home);
+    let (registry, ctx) = dummy_context();
+    handle_create(&registry, &ctx, None, false).await.unwrap();
+
+    // Simulate a second platform already present in manifest.json.
+    let other_plat = if cfg!(windows) {
+        "linux-x86_64"
+    } else {
+        "windows-x86_64"
+    };
+    let manifest_path = project.join(".vx/bundle/manifest.json");
+    let mut m: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    m["platforms"] = serde_json::json!([current_platform(), other_plat]);
+    m["tools"]["demo"]["platform_paths"][other_plat] =
+        serde_json::Value::String(format!("store/demo/1.0.0/{other_plat}"));
+    m["tools"]["demo"]["platform_sizes"][other_plat] = serde_json::json!(2);
+    m["tools"]["demo"]["platform_digests"][other_plat] =
+        serde_json::Value::String(format!("sha256:{}", "a".repeat(64)));
+    fs::write(&manifest_path, m.to_string()).unwrap();
+
+    // Update demo to version 2.0.0 on current platform only.
+    fs::create_dir_all(store_dir.join("demo/2.0.0")).unwrap();
+    fs::write(store_dir.join("demo/2.0.0/marker.txt"), "v2").unwrap();
+    write_lockfile(&project, "demo", LockedTool::new("2.0.0", "local"));
+    handle_update(&registry, &ctx, None, false).await.unwrap();
+
+    let updated = BundleManifest::load(&manifest_path).unwrap();
+    let demo = updated.tools.get("demo").unwrap();
+    assert_eq!(demo.version, "2.0.0");
+    assert!(
+        !demo.platform_paths.contains_key(other_plat),
+        "stale platform_paths entry must be pruned when version changes"
+    );
+    assert!(!demo.platform_digests.contains_key(other_plat));
+    assert!(!updated.platforms.contains(&other_plat.to_string()));
+}
