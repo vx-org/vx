@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{
@@ -272,6 +272,35 @@ def commands():
     (asset_path, digest)
 }
 
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+
+enum HttpHeaderRead {
+    Complete(String),
+    TooLarge,
+    Incomplete,
+}
+
+fn read_http_request_headers(stream: &mut TcpStream) -> HttpHeaderRead {
+    let mut request = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+            return HttpHeaderRead::Complete(String::from_utf8_lossy(&request[..end]).into_owned());
+        }
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(request.len());
+        if remaining == 0 {
+            return HttpHeaderRead::TooLarge;
+        }
+        let to_read = remaining.min(buffer.len());
+        match stream.read(&mut buffer[..to_read]) {
+            Ok(0) => return HttpHeaderRead::Incomplete,
+            Ok(count) => request.extend_from_slice(&buffer[..count]),
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return HttpHeaderRead::Incomplete,
+        }
+    }
+}
+
 /// Start a minimal static file HTTP server serving `root_dir`, optionally requiring
 /// `Authorization: Bearer <token>`.
 struct StaticAuthServer {
@@ -294,15 +323,29 @@ impl StaticAuthServer {
             while !stop_flag.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let mut buf = [0u8; 8192];
-                        let Ok(n) = stream.read(&mut buf) else {
-                            continue;
-                        };
-                        if n == 0 {
+                        // On Windows, accepted sockets inherit nonblocking mode from the
+                        // listener; switch back to blocking I/O with bounded timeouts.
+                        if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let req = match read_http_request_headers(&mut stream) {
+                            HttpHeaderRead::Complete(headers) => headers,
+                            HttpHeaderRead::TooLarge => {
+                                let body = b"{\"error\":\"request headers too large\"}";
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = stream.write_all(body);
+                                let _ = stream.flush();
+                                let _ = stream.shutdown(std::net::Shutdown::Write);
+                                continue;
+                            }
+                            HttpHeaderRead::Incomplete => continue,
+                        };
                         let mut lines = req.lines();
                         let Some(request_line) = lines.next() else {
                             continue;
@@ -331,6 +374,8 @@ impl StaticAuthServer {
                                     body.len()
                                 );
                                 let _ = stream.write_all(body);
+                                let _ = stream.flush();
+                                let _ = stream.shutdown(std::net::Shutdown::Write);
                                 continue;
                             }
                         }
@@ -423,6 +468,102 @@ fn combined_output(out: &Output) -> String {
 }
 
 #[test]
+fn static_auth_server_handles_delayed_split_headers_and_rejects_bad_auth() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("index.json"), b"{\"ok\":true}").unwrap();
+
+    let token = "split-header-test-token";
+    let server = StaticAuthServer::start(root, Some(token.to_string()));
+    let addr = server.base_url.trim_start_matches("http://");
+
+    let send_raw = |chunks: &[(&[u8], u64)]| -> String {
+        let mut stream = TcpStream::connect(addr).expect("connect to StaticAuthServer");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        for (bytes, delay_ms) in chunks {
+            if *delay_ms > 0 {
+                thread::sleep(Duration::from_millis(*delay_ms));
+            }
+            stream.write_all(bytes).expect("write request chunk");
+            stream.flush().expect("flush request chunk");
+        }
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).expect("read response");
+        String::from_utf8_lossy(&resp).into_owned()
+    };
+
+    // Delayed first packet + split Authorization header across multiple TCP writes.
+    let split_resp = send_raw(&[
+        (b"GET /index.json HTTP/1.1\r\nHost: 127.0.0.1\r\n", 10),
+        (b"Authorization: Bea", 20),
+        (
+            format!("rer {token}\r\nConnection: close\r\n\r\n").as_bytes(),
+            20,
+        ),
+    ]);
+    assert!(
+        split_resp.starts_with("HTTP/1.1 200 OK\r\n") && split_resp.ends_with("{\"ok\":true}"),
+        "delayed/split authorized request should return 200 OK, got:\n{split_resp}"
+    );
+
+    // Missing token -> 401.
+    let missing_resp = send_raw(&[(
+        b"GET /index.json HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        0,
+    )]);
+    assert!(
+        missing_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+        "missing token must return 401, got:\n{missing_resp}"
+    );
+
+    // Wrong token -> 401.
+    let wrong_resp = send_raw(&[(
+        b"GET /index.json HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer nope\r\nConnection: close\r\n\r\n",
+        0,
+    )]);
+    assert!(
+        wrong_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+        "wrong token must return 401, got:\n{wrong_resp}"
+    );
+
+    // Oversized headers -> 431 (server stops reading at MAX_HTTP_HEADER_BYTES and
+    // closes after sending 431, which on Windows can emit TCP RST after the reply
+    // when unread request bytes remain in the socket receive buffer).
+    let oversized = format!(
+        "GET /index.json HTTP/1.1\r\nX-Pad: {}\r\n\r\n",
+        "a".repeat(MAX_HTTP_HEADER_BYTES + 128)
+    );
+    let mut stream = TcpStream::connect(addr).expect("connect for oversized header test");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let _ = stream.write_all(oversized.as_bytes());
+    let _ = stream.flush();
+    let mut raw_resp = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw_resp.extend_from_slice(&chunk[..n]),
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::ConnectionReset && !raw_resp.is_empty() =>
+            {
+                break;
+            }
+            Err(e) => panic!("read oversized header response: {e:?}"),
+        }
+    }
+    let too_large_resp = String::from_utf8_lossy(&raw_resp).into_owned();
+    assert!(
+        too_large_resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"),
+        "oversized headers must return 431, got:\n{too_large_resp}"
+    );
+}
+
+#[test]
 fn installs_and_isolates_two_builds_of_same_version_across_local_and_authenticated_http_sources() {
     if !python_rez_target_supported() {
         // Python provider Rez targets are x64-only (windows/x64, macos/x64, linux/x64);
@@ -510,6 +651,20 @@ python = "3.7.9"
         !unauth_out.status.success(),
         "unauthenticated request against private source must fail:\n{}",
         combined_output(&unauth_out)
+    );
+
+    let wrong_token_env = HashMap::from([("VX_E2E_CUSTOM_TOKEN", "wrong-rez-token-example")]);
+    let wrong_auth_out = run_vx(
+        &project_b,
+        &shared_vx_home,
+        &["python@3.7.9", "--version"],
+        &wrong_token_env,
+        &["VX_SOURCE_TOKEN"],
+    );
+    assert!(
+        !wrong_auth_out.status.success(),
+        "wrong bearer token against private source must fail:\n{}",
+        combined_output(&wrong_auth_out)
     );
 
     // 2. Project B WITH token_env set installs, locks, and activates studio-b + pip.

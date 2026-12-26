@@ -2,7 +2,9 @@
 
 use crate::commands::dev::tools::get_registry;
 use crate::commands::setup::ConfigView;
-use crate::commands::tool_paths::{build_runtime_spec, installed_rez_bundles};
+use crate::commands::tool_paths::{
+    build_runtime_spec, bundle_toolchain_env, installed_rez_bundles, resolve_project_bundle,
+};
 use anyhow::Result;
 use std::collections::HashMap;
 use std::env;
@@ -97,11 +99,18 @@ pub async fn generate_env_export(config: &ConfigView, format: ExportFormat) -> R
     let (registry, context) = get_registry()?;
 
     // Create RuntimeSpecs with proper bin directories from runtime providers
+    let tool_pairs: Vec<(String, String)> = config
+        .tools
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     let mut tool_specs = Vec::new();
     for (tool_name, version) in &config.tools {
         crate::registry::ensure_valid_rez_source(tool_name)?;
         // Merge runtime-specific environment variables (e.g., MSVC's INCLUDE, LIB)
-        if let Some(provider) = registry.providers().iter().find(|p| p.supports(tool_name))
+        // when not shadowed by a project-local bundle.
+        if resolve_project_bundle(&registry, tool_name, version).is_none()
+            && let Some(provider) = registry.providers().iter().find(|p| p.supports(tool_name))
             && let Some(runtime) = provider.get_runtime(tool_name)
             && let Ok(runtime_env) = runtime.prepare_environment(version, &context).await
         {
@@ -112,6 +121,8 @@ pub async fn generate_env_export(config: &ConfigView, format: ExportFormat) -> R
 
         tool_specs.push(build_runtime_spec(&registry, &context, tool_name, version).await?);
     }
+
+    env_vars.extend(bundle_toolchain_env(&registry, &tool_pairs));
 
     // Build environment using ToolEnvironment
     let bundles = installed_rez_bundles(&registry, &context, &tool_specs).await?;

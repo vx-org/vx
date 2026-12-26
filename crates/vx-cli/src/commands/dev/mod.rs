@@ -36,7 +36,7 @@ pub use export::{
     validate_exports,
 };
 pub use handler::build_script_environment;
-pub use handler::handle;
+pub use handler::{handle, handle_with_cache_mode};
 // Dev shell nesting contract: exposed so the depth/warning helpers can be
 // covered by integration tests under crates/vx-cli/tests/.
 pub use handler::{

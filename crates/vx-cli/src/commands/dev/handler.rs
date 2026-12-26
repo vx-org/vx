@@ -7,7 +7,9 @@ use super::shell::spawn_dev_shell;
 use super::tools::get_registry;
 use crate::commands::common::load_config_view_cwd;
 use crate::commands::setup::ConfigView;
-use crate::commands::tool_paths::{build_runtime_spec, installed_rez_bundles};
+use crate::commands::tool_paths::{
+    build_runtime_spec, bundle_toolchain_env, installed_rez_bundles, resolve_project_bundle,
+};
 use crate::ui::UI;
 use anyhow::{Context, Result};
 use colored::*;
@@ -21,6 +23,12 @@ use vx_starlark::provider::{EnvOp, apply_env_ops};
 
 /// Handle dev command with Args
 pub async fn handle(args: &Args) -> Result<()> {
+    handle_with_cache_mode(args, vx_runtime::CacheMode::Normal).await
+}
+
+/// Handle dev command with an explicit cache mode so offline mode skips auto-install
+/// when the project bundle already provides all configured tools.
+pub async fn handle_with_cache_mode(args: &Args, cache_mode: vx_runtime::CacheMode) -> Result<()> {
     // Populate the Starlark provider handles used for dep expansion (Phase 1),
     // env ops (Phase 2) and system tool detection. The registry is built lazily
     // and `vx dev` never triggered it, so every lookup silently found nothing.
@@ -62,8 +70,19 @@ pub async fn handle(args: &Args) -> Result<()> {
             .get("auto_install")
             .map(|v| v == "true")
             .unwrap_or(true);
+        let offline =
+            matches!(cache_mode, vx_runtime::CacheMode::Offline) || !vx_resolver::is_online();
+        let all_bundled = if offline {
+            let (registry, _) = get_registry()?;
+            config
+                .tools
+                .iter()
+                .all(|(name, version)| resolve_project_bundle(&registry, name, version).is_some())
+        } else {
+            false
+        };
 
-        if auto_install {
+        if auto_install && !all_bundled {
             // Reuse sync's tool installation logic to avoid duplication
             let (registry, _) = get_registry()?;
             crate::commands::sync::handle(
@@ -419,6 +438,9 @@ async fn build_dev_environment(
         tool_specs.push(build_runtime_spec(&registry, &context, tool_name, version).await?);
     }
 
+    // Relocated bundle toolchain homes override any Starlark/host env vars.
+    env_vars.extend(bundle_toolchain_env(&registry, &resolved_order));
+
     let bundles = installed_rez_bundles(&registry, &context, &tool_specs).await?;
 
     // Inject system-PATH deps (discovered in Phase 1) into env_vars PATH
@@ -547,11 +569,17 @@ pub fn build_script_environment(config: &ConfigView) -> Result<HashMap<String, S
 
     let build_environment = async {
         ensure_starlark_handles().await;
+        let tool_pairs: Vec<(String, String)> = config
+            .tools
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         let mut specs = Vec::with_capacity(config.tools.len());
         for (name, version) in &config.tools {
             crate::registry::ensure_valid_rez_source(name)?;
             specs.push(build_runtime_spec(&registry, &context, name, version).await?);
         }
+        env_vars.extend(bundle_toolchain_env(&registry, &tool_pairs));
         let bundles = installed_rez_bundles(&registry, &context, &specs).await?;
         let mut builder = ToolEnvironment::new()
             .tools_from_specs(specs)

@@ -38,4 +38,4 @@ workspace-hack = { version = "0.1", path = "../workspace-hack" }
 rstest = { workspace = true }
 tokio-test = { workspace = true }
 tempfile = { workspace = true }
-vx-runtime = { workspace = true, features = ["testing"] }
+vx-runtime = { workspace = true, features = ["testing", "rez-bundles"] }
