@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.9.43](https://github.com/vx-org/vx/compare/v0.9.42...v0.9.43) (2026-12-26)
+
+
+### Features
+
+* support explicitly configured Rez runtime sources ([#1261](https://github.com/vx-org/vx/issues/1261)) ([a8b5fca](https://github.com/vx-org/vx/commit/a8b5fca6f3e401387a3a8806e1e6059d16757b1d))
+
+
+### Bug Fixes
+
+* isolate portable bundle identity and harden offline lifecycle ([#1265](https://github.com/vx-org/vx/issues/1265)) ([c29e616](https://github.com/vx-org/vx/commit/c29e61625746cebbdb0eb977c2ee41d2f959b19c)), refs [#1266](https://github.com/vx-org/vx/issues/1266)
+* preserve Linux ABI in provider hooks ([#1251](https://github.com/vx-org/vx/issues/1251)) ([b77aebb](https://github.com/vx-org/vx/commit/b77aebb375e255b90c697460bd2e6f576d3dbd31))
+
 ## [0.9.42](https://github.com/vx-org/vx/compare/v0.9.41...v0.9.42) (2026-12-25)
 
 
