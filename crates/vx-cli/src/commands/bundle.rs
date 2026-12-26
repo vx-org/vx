@@ -17,14 +17,16 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use vx_paths::VxPaths;
 use vx_paths::project::{LOCK_FILE_NAME, PROJECT_VX_DIR, find_vx_config};
-use vx_resolver::LockFile;
+use vx_resolver::{LockFile, LockedTool};
 use vx_runtime::ProviderRegistry;
+use vx_runtime::manifest_runtime::integrity::REZ_ARTIFACT_RECEIPT_FILE;
 
 // Re-export from vx_resolver for consistency
 pub use vx_resolver::{
@@ -63,10 +65,31 @@ pub struct BundledTool {
     /// Platform-specific paths: platform -> path
     #[serde(default)]
     pub platform_paths: HashMap<String, String>,
+    /// Platform-specific uncompressed sizes in bytes
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub platform_sizes: BTreeMap<String, u64>,
+    /// Platform-specific deterministic SHA-256 tree digests (`sha256:<hex>`)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub platform_digests: BTreeMap<String, String>,
+    /// Platform-specific ABI labels (e.g. `msvc`, `gnu`, `musl`)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub platform_abis: BTreeMap<String, String>,
     /// Size in bytes (total across all platforms)
     pub size: u64,
-    /// Source (where it was bundled from)
+    /// Portable source identity (never a machine-local store path)
     pub source: String,
+    /// Locked/verified artifact SHA-256 checksum (`sha256:<hex>`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
+    /// Immutable Rez build/release tag when bundled from a Rez source
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rez_build: Option<String>,
+    /// Portable 16-hex Rez source identity hash when bundled from a Rez source
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rez_source_id: Option<String>,
+    /// Safe non-secret metadata preserved from `vx.lock`
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
 }
 
 impl BundledTool {
@@ -112,12 +135,42 @@ impl BundleManifest {
     pub fn load(path: &Path) -> Result<Self> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("Failed to read bundle manifest: {}", path.display()))?;
+        Self::parse(&content)
+    }
+
+    /// Parse and validate a manifest JSON string (supports v1 and v2).
+    fn parse(content: &str) -> Result<Self> {
         let mut manifest: Self =
-            serde_json::from_str(&content).with_context(|| "Failed to parse bundle manifest")?;
+            serde_json::from_str(content).with_context(|| "Failed to parse bundle manifest")?;
+
+        if manifest.version == 0 || manifest.version > 2 {
+            return Err(anyhow::anyhow!(
+                "Unsupported bundle manifest version: {} (supported: 1, 2)",
+                manifest.version
+            ));
+        }
 
         // Migrate v1 to v2 format if needed
         if manifest.version < 2 {
             manifest.migrate_to_v2();
+        }
+
+        // Validate digest format strings when present.
+        for (tool_name, tool) in &manifest.tools {
+            for (platform, digest) in &tool.platform_digests {
+                if !is_valid_sha256_prefixed(digest) {
+                    return Err(anyhow::anyhow!(
+                        "Invalid digest format for {tool_name} [{platform}]: {digest}"
+                    ));
+                }
+            }
+            if let Some(ref checksum) = tool.checksum
+                && !is_valid_sha256_prefixed(checksum)
+            {
+                return Err(anyhow::anyhow!(
+                    "Invalid checksum format for {tool_name}: {checksum}"
+                ));
+            }
         }
 
         Ok(manifest)
@@ -172,17 +225,66 @@ impl BundleManifest {
             version: version.clone(),
             path: String::new(),
             platform_paths: HashMap::new(),
+            platform_sizes: BTreeMap::new(),
+            platform_digests: BTreeMap::new(),
+            platform_abis: BTreeMap::new(),
             size: 0,
             source: source.clone(),
+            checksum: None,
+            rez_build: None,
+            rez_source_id: None,
+            metadata: BTreeMap::new(),
         });
 
         // Update version if different (should be same across platforms)
         tool.version = version;
         tool.platform_paths.insert(platform.to_string(), path);
-        tool.size += size;
+        tool.platform_sizes.insert(platform.to_string(), size);
         tool.source = source;
 
-        self.total_size += size;
+        self.recalculate_totals();
+    }
+
+    /// Record full portable identity, digest, and platform metadata for a tool.
+    #[allow(clippy::too_many_arguments)]
+    fn set_tool_platform_details(
+        &mut self,
+        name: String,
+        platform: &str,
+        version: String,
+        path: String,
+        size: u64,
+        digest: String,
+        abi: Option<String>,
+        source: String,
+        checksum: Option<String>,
+        rez_build: Option<String>,
+        rez_source_id: Option<String>,
+        metadata: BTreeMap<String, String>,
+    ) {
+        self.add_tool_platform(name.clone(), platform, version, path, size, source);
+        if let Some(tool) = self.tools.get_mut(&name) {
+            tool.platform_digests.insert(platform.to_string(), digest);
+            if let Some(abi) = abi {
+                tool.platform_abis.insert(platform.to_string(), abi);
+            }
+            tool.checksum = checksum;
+            tool.rez_build = rez_build;
+            tool.rez_source_id = rez_source_id;
+            tool.metadata = metadata;
+        }
+    }
+
+    /// Recompute per-tool and manifest total sizes from `platform_sizes` when available.
+    fn recalculate_totals(&mut self) {
+        let mut total = 0u64;
+        for tool in self.tools.values_mut() {
+            if !tool.platform_sizes.is_empty() {
+                tool.size = tool.platform_sizes.values().sum();
+            }
+            total += tool.size;
+        }
+        self.total_size = total;
     }
 
     /// Check if this bundle supports a specific platform
@@ -208,6 +310,345 @@ impl Default for BundleManifest {
 /// Get current platform string
 fn current_platform() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Get current target ABI label when known.
+fn current_abi() -> Option<String> {
+    #[cfg(target_env = "msvc")]
+    {
+        Some("msvc".to_string())
+    }
+    #[cfg(target_env = "gnu")]
+    {
+        Some("gnu".to_string())
+    }
+    #[cfg(target_env = "musl")]
+    {
+        Some("musl".to_string())
+    }
+    #[cfg(not(any(target_env = "msvc", target_env = "gnu", target_env = "musl")))]
+    {
+        None
+    }
+}
+
+/// Resolved store location and portable identity for a locked tool.
+struct ResolvedToolSource {
+    store_path: PathBuf,
+    portable_source: String,
+    rez_source_id: Option<String>,
+    rez_build: Option<String>,
+    checksum: Option<String>,
+    metadata: BTreeMap<String, String>,
+}
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_valid_sha256_prefixed(value: &str) -> bool {
+    value
+        .strip_prefix("sha256:")
+        .is_some_and(is_valid_sha256_hex)
+}
+
+fn normalize_sha256(value: &str) -> Result<String> {
+    let hex = value.strip_prefix("sha256:").unwrap_or(value).trim();
+    if !is_valid_sha256_hex(hex) {
+        return Err(anyhow::anyhow!(
+            "Invalid SHA-256 digest '{value}': expected 64 hexadecimal characters"
+        ));
+    }
+    Ok(format!("sha256:{}", hex.to_ascii_lowercase()))
+}
+
+fn is_sensitive_metadata_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    [
+        "token",
+        "secret",
+        "password",
+        "credential",
+        "authorization",
+        "cookie",
+        "api_key",
+        "private_key",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn strip_url_userinfo(value: &str) -> String {
+    let Some(scheme_end) = value.find("://") else {
+        return value.to_string();
+    };
+    let rest_start = scheme_end + 3;
+    let rest = &value[rest_start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at_pos) = authority.rfind('@') else {
+        return value.to_string();
+    };
+    format!(
+        "{}{}{}",
+        &value[..rest_start],
+        &authority[at_pos + 1..],
+        &rest[authority_end..]
+    )
+}
+
+fn sanitize_metadata(meta: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    meta.iter()
+        .filter(|(k, _)| !is_sensitive_metadata_key(k))
+        .map(|(k, v)| (k.clone(), strip_url_userinfo(v)))
+        .collect()
+}
+
+fn sanitize_source_string(source: &str) -> String {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        "vx-store".to_string()
+    } else {
+        strip_url_userinfo(trimmed)
+    }
+}
+
+fn read_and_verify_rez_receipt(
+    store_path: &Path,
+    locked_checksum: Option<&str>,
+) -> Result<Option<String>> {
+    let locked_norm = locked_checksum.map(normalize_sha256).transpose()?;
+    let receipt_path = store_path.join(REZ_ARTIFACT_RECEIPT_FILE);
+    if !receipt_path.is_file() {
+        return Ok(locked_norm);
+    }
+
+    let raw = fs::read_to_string(&receipt_path)
+        .with_context(|| format!("Failed to read Rez receipt: {}", receipt_path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("Failed to parse Rez receipt: {}", receipt_path.display()))?;
+    let receipt_norm = value
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .map(normalize_sha256)
+        .transpose()?;
+
+    match (locked_norm, receipt_norm) {
+        (Some(locked_sha), Some(receipt_sha)) if locked_sha != receipt_sha => Err(anyhow::anyhow!(
+            "Checksum mismatch for {}: vx.lock expects {locked_sha}, receipt records {receipt_sha}",
+            store_path.display()
+        )),
+        (Some(locked_sha), _) => Ok(Some(locked_sha)),
+        (None, Some(receipt_sha)) => Ok(Some(receipt_sha)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn resolve_locked_tool_source(
+    store_dir: &Path,
+    tool_name: &str,
+    locked: &LockedTool,
+) -> Result<ResolvedToolSource> {
+    let active_rez = crate::registry::active_rez_source_for_tool(tool_name);
+    let (store_path, portable_source, rez_source_id, rez_build) = match active_rez {
+        Some(Err(err)) => {
+            return Err(anyhow::anyhow!(
+                "Invalid explicit Rez source for '{tool_name}': {err}"
+            ));
+        }
+        Some(Ok(rez_source)) => {
+            let locked_hash = locked.metadata.get("rez_source_id").map(String::as_str);
+            if locked.source != rez_source.source_id
+                || locked_hash != Some(rez_source.identity_hash.as_str())
+            {
+                return Err(anyhow::anyhow!(
+                    "Rez source mismatch for '{tool_name}@{}': vx.lock expects source='{}' (id={}), active config resolves source='{}' (id={}). Run 'vx lock' to refresh.",
+                    locked.version,
+                    locked.source,
+                    locked_hash.unwrap_or("<none>"),
+                    rez_source.source_id,
+                    rez_source.identity_hash
+                ));
+            }
+            let build = locked.metadata.get("rez_build").cloned().or_else(|| {
+                rez_source
+                    .resolve_release_tag(tool_name, &locked.version)
+                    .ok()
+            });
+            (
+                store_dir.join(&rez_source.store_name).join(&locked.version),
+                sanitize_source_string(&rez_source.source_id),
+                Some(rez_source.identity_hash),
+                build,
+            )
+        }
+        None => {
+            if let Some(locked_hash) = locked.metadata.get("rez_source_id") {
+                return Err(anyhow::anyhow!(
+                    "Tool '{tool_name}@{}' is locked to explicit Rez source '{}' (id={locked_hash}), which is no longer configured. Refusing to fall back to the default public store.",
+                    locked.version,
+                    locked.source
+                ));
+            }
+            (
+                store_dir.join(tool_name).join(&locked.version),
+                sanitize_source_string(&locked.source),
+                None,
+                locked.metadata.get("rez_build").cloned(),
+            )
+        }
+    };
+
+    if !store_path.is_dir() {
+        return Err(anyhow::anyhow!(
+            "Tool '{tool_name}@{}' (source: '{portable_source}') is not installed in the expected store. Run 'vx install {tool_name}@{}' first.",
+            locked.version,
+            locked.version
+        ));
+    }
+
+    let checksum = read_and_verify_rez_receipt(&store_path, locked.checksum.as_deref())?;
+    let metadata = sanitize_metadata(&locked.metadata);
+
+    Ok(ResolvedToolSource {
+        store_path,
+        portable_source,
+        rez_source_id,
+        rez_build,
+        checksum,
+        metadata,
+    })
+}
+
+/// Expand requested tools with their transitive locked dependencies in deterministic order.
+fn expand_locked_dependencies(lockfile: &LockFile, roots: Vec<String>) -> Vec<String> {
+    let mut visited = BTreeSet::new();
+    let mut queue: VecDeque<String> = roots.into_iter().collect();
+
+    while let Some(name) = queue.pop_front() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if let Some(deps) = lockfile.dependencies.get(&name) {
+            for dep in deps {
+                if !visited.contains(dep) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+
+    visited.into_iter().collect()
+}
+
+fn collect_relative_files(
+    base: &Path,
+    current: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    let mut entries = fs::read_dir(current)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_relative_files(base, &path, out)?;
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+/// Compute a deterministic SHA-256 tree digest (`sha256:<hex>`), total byte size, and file count.
+fn compute_dir_digest(dir: &Path) -> Result<(String, u64, usize)> {
+    let mut files = Vec::new();
+    collect_relative_files(dir, dir, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut hasher = Sha256::new();
+    let mut total_bytes = 0u64;
+    let mut buf = [0u8; 16 * 1024];
+
+    for (rel, path) in &files {
+        let len = fs::metadata(path)?.len();
+        total_bytes += len;
+        hasher.update(b"F\0");
+        hasher.update(rel.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(len.to_le_bytes());
+        hasher.update(b"\0");
+
+        let mut file = fs::File::open(path)?;
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    }
+
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let digest = format!("sha256:{hex}");
+    Ok((digest, total_bytes, files.len()))
+}
+
+fn is_safe_archive_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains(':') {
+        return false;
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..") {
+        return false;
+    }
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+fn staging_dir_path(parent: &Path, prefix: &str) -> PathBuf {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    parent.join(format!("{prefix}-{}-{nanos}", std::process::id()))
+}
+
+fn replace_dir(staged: &Path, dest: &Path) -> Result<()> {
+    let backup = if dest.exists() {
+        let b = staging_dir_path(dest.parent().unwrap_or(Path::new(".")), ".bundle-old");
+        fs::rename(dest, &b)?;
+        Some(b)
+    } else {
+        None
+    };
+
+    if let Err(err) = fs::rename(staged, dest) {
+        if let Some(ref b) = backup {
+            let _ = fs::rename(b, dest);
+        }
+        return Err(err).with_context(|| format!("Failed to move bundle into {}", dest.display()));
+    }
+
+    if let Some(b) = backup {
+        let _ = fs::remove_dir_all(&b);
+    }
+    Ok(())
 }
 
 /// Get current time as RFC3339 string
@@ -287,7 +728,6 @@ pub async fn handle_create(
     let project_root = config_path.parent().unwrap_or(&current_dir);
     let lock_path = project_root.join(LOCK_FILE_NAME);
     let bundle_dir = project_root.join(PROJECT_VX_DIR).join(BUNDLE_DIR);
-    let bundle_store = bundle_dir.join("store");
     let manifest_path = bundle_dir.join(BUNDLE_MANIFEST);
 
     // Load lock file
@@ -301,8 +741,8 @@ pub async fn handle_create(
     let lockfile = LockFile::load(&lock_path)
         .with_context(|| format!("Failed to load {}", lock_path.display()))?;
 
-    // Determine which tools to bundle
-    let tools_to_bundle: Vec<String> = match tools {
+    // Determine which tools to bundle (expanding transitive dependencies from vx.lock)
+    let requested_roots: Vec<String> = match tools {
         Some(t) => t,
         None => lockfile
             .tool_names()
@@ -310,75 +750,109 @@ pub async fn handle_create(
             .map(|s| s.to_string())
             .collect(),
     };
+    let tools_to_bundle = expand_locked_dependencies(&lockfile, requested_roots);
 
     if tools_to_bundle.is_empty() {
         println!("No tools to bundle");
         return Ok(());
     }
 
-    println!("Creating bundle for {} tools...", tools_to_bundle.len());
-
-    // Create bundle directory
-    fs::create_dir_all(&bundle_store)?;
-
-    let mut manifest = BundleManifest::new();
+    // Validate all locked sources before writing anything.
     let vx_paths = VxPaths::default();
-
+    let mut resolved_tools = Vec::with_capacity(tools_to_bundle.len());
     for tool_name in &tools_to_bundle {
-        let locked = match lockfile.get_tool(tool_name) {
-            Some(t) => t,
-            None => {
-                eprintln!("  ⚠ {} not found in lock file, skipping", tool_name);
-                continue;
-            }
-        };
-
-        if verbose {
-            println!("  Bundling {} {}...", tool_name, locked.version);
-        }
-
-        // Find source path in global store
-        let source_path = vx_paths.store_dir.join(tool_name).join(&locked.version);
-
-        if !source_path.exists() {
-            eprintln!(
-                "  ⚠ {} {} not installed, run 'vx install {}@{}' first",
-                tool_name, locked.version, tool_name, locked.version
-            );
-            continue;
-        }
-
-        let platform = current_platform();
-
-        // Copy to bundle with platform subdirectory: store/{tool}/{version}/{platform}/
-        let dest_path = bundle_store
-            .join(tool_name)
-            .join(&locked.version)
-            .join(&platform);
-        let size = copy_dir_recursive(&source_path, &dest_path)?;
-
-        // Add tool with platform-specific path
-        manifest.add_tool_platform(
-            tool_name.clone(),
-            &platform,
-            locked.version.clone(),
-            format!("store/{}/{}/{}", tool_name, locked.version, platform),
-            size,
-            source_path.display().to_string(),
-        );
-
-        println!(
-            "  ✓ {} {} [{}] ({} MB)",
-            tool_name,
-            locked.version,
-            platform,
-            size / 1024 / 1024
-        );
+        let locked = lockfile.get_tool(tool_name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Tool '{}' not found in {}. Run 'vx lock' first.",
+                tool_name,
+                LOCK_FILE_NAME
+            )
+        })?;
+        let resolved = resolve_locked_tool_source(&vx_paths.store_dir, tool_name, locked)?;
+        resolved_tools.push((tool_name.clone(), locked.clone(), resolved));
     }
 
-    // Save manifest
-    manifest.save(&manifest_path)?;
+    println!("Creating bundle for {} tools...", resolved_tools.len());
 
+    let vx_dir = project_root.join(PROJECT_VX_DIR);
+    fs::create_dir_all(&vx_dir)?;
+    let staged_dir = staging_dir_path(&vx_dir, ".bundle-create");
+    let staged_store = staged_dir.join("store");
+    let staged_manifest_path = staged_dir.join(BUNDLE_MANIFEST);
+    fs::create_dir_all(&staged_store)?;
+
+    let create_result: Result<BundleManifest> = (|| {
+        let mut manifest = BundleManifest::new();
+        let platform = current_platform();
+        let abi = current_abi();
+
+        for (tool_name, locked, resolved) in &resolved_tools {
+            if verbose {
+                println!(
+                    "  Bundling {} {} (source: {})...",
+                    tool_name, locked.version, resolved.portable_source
+                );
+            }
+
+            // Copy to bundle with platform subdirectory: store/{tool}/{version}/{platform}/
+            let dest_path = staged_store
+                .join(tool_name)
+                .join(&locked.version)
+                .join(&platform);
+            copy_dir_recursive(&resolved.store_path, &dest_path)?;
+
+            let (digest, size, file_count) = compute_dir_digest(&dest_path)?;
+            if file_count == 0 {
+                return Err(anyhow::anyhow!(
+                    "Tool '{}@{}' store directory is empty (source: '{}')",
+                    tool_name,
+                    locked.version,
+                    resolved.portable_source
+                ));
+            }
+
+            manifest.set_tool_platform_details(
+                tool_name.clone(),
+                &platform,
+                locked.version.clone(),
+                format!("store/{}/{}/{}", tool_name, locked.version, platform),
+                size,
+                digest,
+                abi.clone(),
+                resolved.portable_source.clone(),
+                resolved.checksum.clone(),
+                resolved.rez_build.clone(),
+                resolved.rez_source_id.clone(),
+                resolved.metadata.clone(),
+            );
+
+            println!(
+                "  ✓ {} {} [{}] ({} MB)",
+                tool_name,
+                locked.version,
+                platform,
+                size / 1024 / 1024
+            );
+        }
+
+        manifest.save(&staged_manifest_path)?;
+        Ok(manifest)
+    })();
+
+    let manifest = match create_result {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staged_dir);
+            return Err(err);
+        }
+    };
+
+    if let Err(err) = replace_dir(&staged_dir, &bundle_dir) {
+        let _ = fs::remove_dir_all(&staged_dir);
+        return Err(err);
+    }
+
+    let _ = manifest_path;
     let platform = current_platform();
     println!(
         "\n✓ Bundle created: {} tools for {}, {} MB total",
@@ -431,8 +905,8 @@ pub async fn handle_update(
     let lockfile = LockFile::load(&lock_path)
         .with_context(|| format!("Failed to load {}", lock_path.display()))?;
 
-    // Determine which tools to check
-    let tools_to_check: Vec<String> = match tools {
+    // Determine which tools to check (expanding transitive dependencies from vx.lock)
+    let requested_roots: Vec<String> = match tools {
         Some(t) => t,
         None => lockfile
             .tool_names()
@@ -440,8 +914,10 @@ pub async fn handle_update(
             .map(|s| s.to_string())
             .collect(),
     };
+    let tools_to_check = expand_locked_dependencies(&lockfile, requested_roots);
 
     let vx_paths = VxPaths::default();
+    let abi = current_abi();
     let mut updated = 0;
     let mut added = 0;
     let mut platform_added = 0;
@@ -453,24 +929,30 @@ pub async fn handle_update(
         println!("Updating bundle for platform {}...", platform);
     }
 
-    // Check for updates and additions
+    // Validate all requested/locked entries before mutating the bundle.
+    let mut pending_updates = Vec::new();
     for tool_name in &tools_to_check {
-        let locked = match lockfile.get_tool(tool_name) {
-            Some(t) => t,
-            None => continue,
-        };
+        let locked = lockfile.get_tool(tool_name).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Tool '{}' not found in {}. Run 'vx lock' first.",
+                tool_name,
+                LOCK_FILE_NAME
+            )
+        })?;
+        let resolved = resolve_locked_tool_source(&vx_paths.store_dir, tool_name, locked)?;
 
-        // Check if this tool/version/platform combination exists
         let existing_tool = manifest.tools.get(tool_name);
-        let needs_update = match existing_tool {
-            Some(bundled) => {
-                // Version changed or platform not present
-                bundled.version != locked.version || bundled.path_for_platform(&platform).is_none()
-            }
-            None => true, // New tool
-        };
+        let identity_changed = existing_tool.is_some_and(|bundled| {
+            bundled.version != locked.version
+                || bundled.source != resolved.portable_source
+                || bundled.rez_source_id != resolved.rez_source_id
+                || bundled.rez_build != resolved.rez_build
+                || (resolved.checksum.is_some() && bundled.checksum != resolved.checksum)
+        });
+        let platform_missing =
+            existing_tool.is_some_and(|bundled| bundled.path_for_platform(&platform).is_none());
 
-        if !needs_update {
+        if existing_tool.is_some() && !identity_changed && !platform_missing {
             if verbose {
                 println!(
                     "  ○ {} {} [{}] (unchanged)",
@@ -480,72 +962,86 @@ pub async fn handle_update(
             continue;
         }
 
-        // Find source path
-        let source_path = vx_paths.store_dir.join(tool_name).join(&locked.version);
+        pending_updates.push((
+            tool_name.clone(),
+            locked.clone(),
+            resolved,
+            existing_tool.map(|t| t.version.clone()),
+            identity_changed,
+            platform_missing,
+        ));
+    }
 
-        if !source_path.exists() {
-            eprintln!(
-                "  ⚠ {} {} not installed, run 'vx install {}@{}' first",
-                tool_name, locked.version, tool_name, locked.version
-            );
-            continue;
+    for (tool_name, locked, resolved, old_version, identity_changed, platform_missing) in
+        pending_updates
+    {
+        let dest_path = bundle_store
+            .join(&tool_name)
+            .join(&locked.version)
+            .join(&platform);
+        let staged_tool_dir = staging_dir_path(&bundle_dir, ".bundle-tool-tmp");
+        copy_dir_recursive(&resolved.store_path, &staged_tool_dir)?;
+
+        let (digest, size, file_count) = match compute_dir_digest(&staged_tool_dir) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&staged_tool_dir);
+                return Err(err);
+            }
+        };
+        if file_count == 0 {
+            let _ = fs::remove_dir_all(&staged_tool_dir);
+            return Err(anyhow::anyhow!(
+                "Tool '{}@{}' store directory is empty (source: '{}')",
+                tool_name,
+                locked.version,
+                resolved.portable_source
+            ));
         }
 
-        // Remove old version for this platform if version changed
-        let is_version_update = existing_tool
-            .map(|t| t.version != locked.version)
-            .unwrap_or(false);
-        let is_platform_add = existing_tool
-            .map(|t| t.path_for_platform(&platform).is_none())
-            .unwrap_or(false);
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        replace_dir(&staged_tool_dir, &dest_path)?;
 
-        if is_version_update {
-            if let Some(old_tool) = existing_tool {
-                // Remove old version's platform directory
-                let old_path = bundle_store
-                    .join(tool_name)
-                    .join(&old_tool.version)
-                    .join(&platform);
+        let action = if identity_changed {
+            if let Some(ref old_ver) = old_version
+                && old_ver != &locked.version
+            {
+                let old_path = bundle_store.join(&tool_name).join(old_ver).join(&platform);
                 if old_path.exists() {
                     fs::remove_dir_all(&old_path)?;
                 }
-                // If this was the only platform, remove the version directory too
-                let version_dir = bundle_store.join(tool_name).join(&old_tool.version);
+                let version_dir = bundle_store.join(&tool_name).join(old_ver);
                 if version_dir.exists() && fs::read_dir(&version_dir)?.next().is_none() {
                     fs::remove_dir_all(&version_dir)?;
                 }
             }
             updated += 1;
-        } else if is_platform_add {
+            "↑"
+        } else if platform_missing {
             platform_added += 1;
+            "⊕"
         } else {
             added += 1;
-        }
+            "+"
+        };
 
-        // Copy new version with platform subdirectory
-        let dest_path = bundle_store
-            .join(tool_name)
-            .join(&locked.version)
-            .join(&platform);
-        let size = copy_dir_recursive(&source_path, &dest_path)?;
-
-        // Add/update tool with platform-specific path
-        manifest.add_tool_platform(
+        manifest.set_tool_platform_details(
             tool_name.clone(),
             &platform,
             locked.version.clone(),
             format!("store/{}/{}/{}", tool_name, locked.version, platform),
             size,
-            source_path.display().to_string(),
+            digest,
+            abi.clone(),
+            resolved.portable_source,
+            resolved.checksum,
+            resolved.rez_build,
+            resolved.rez_source_id,
+            resolved.metadata,
         );
 
-        let action = if is_version_update {
-            "↑"
-        } else if is_platform_add {
-            "⊕"
-        } else {
-            "+"
-        };
         println!(
             "  {} {} {} [{}] ({} MB)",
             action,
@@ -635,6 +1131,23 @@ pub async fn handle_status(verbose: bool) -> Result<()> {
                 tool.size / 1024 / 1024,
                 platforms.join(", ")
             );
+            if verbose {
+                if !tool.source.is_empty() {
+                    println!("      source: {}", tool.source);
+                }
+                if let Some(ref build) = tool.rez_build {
+                    println!("      rez_build: {build}");
+                }
+                if let Some(ref source_id) = tool.rez_source_id {
+                    println!("      rez_source_id: {source_id}");
+                }
+                if let Some(ref checksum) = tool.checksum {
+                    println!("      checksum: {checksum}");
+                }
+                if let Some(digest) = tool.platform_digests.get(&current_platform) {
+                    println!("      digest[{current_platform}]: {digest}");
+                }
+            }
         }
     }
 
@@ -697,13 +1210,21 @@ pub async fn handle_export(
 
     let manifest = BundleManifest::load(&manifest_path)?;
 
-    // Determine which platforms to export
+    // Determine which platforms to export (fail closed on unknown requested platforms)
     let platforms_to_export: Vec<String> = match &platforms {
-        Some(p) => p
-            .iter()
-            .filter(|plat| manifest.platforms.contains(plat))
-            .cloned()
-            .collect(),
+        Some(requested) => {
+            for plat in requested {
+                if !manifest.platforms.contains(plat) {
+                    return Err(anyhow::anyhow!(
+                        "Requested platform '{}' is not in bundle. Available: {}",
+                        plat,
+                        manifest.platforms.join(", ")
+                    ));
+                }
+            }
+            let dedup: BTreeSet<String> = requested.iter().cloned().collect();
+            dedup.into_iter().collect()
+        }
         None => manifest.platforms.clone(),
     };
 
@@ -726,94 +1247,73 @@ pub async fn handle_export(
         current_dir.join(format!("vx-bundle-{}.tar.gz", platform_suffix))
     });
 
-    // Filter tools if specified
-    let tools_to_export: Vec<&String> = match &tools {
-        Some(t) => manifest.tools.keys().filter(|k| t.contains(k)).collect(),
-        None => manifest.tools.keys().collect(),
+    // Filter tools if specified (fail closed on unknown requested tools)
+    let mut tools_to_export: Vec<String> = match &tools {
+        Some(requested) => {
+            for name in requested {
+                if !manifest.tools.contains_key(name) {
+                    return Err(anyhow::anyhow!(
+                        "Requested tool '{}' is not in bundle manifest",
+                        name
+                    ));
+                }
+            }
+            let set: BTreeSet<String> = requested.iter().cloned().collect();
+            set.into_iter().collect()
+        }
+        None => manifest.tools.keys().cloned().collect(),
     };
+    tools_to_export.sort();
 
     if tools_to_export.is_empty() {
         return Err(anyhow::anyhow!("No tools to export"));
     }
 
-    println!("Exporting bundle to {}...", output_path.display());
-    if platforms_to_export.len() < manifest.platforms.len() {
-        println!("  Platforms: {}", platforms_to_export.join(", "));
-    }
-
-    // Create tar.gz archive
-    let file = fs::File::create(&output_path)
-        .with_context(|| format!("Failed to create {}", output_path.display()))?;
-
-    let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-    let mut tar = tar::Builder::new(enc);
-
-    // Create filtered manifest for export
-    let mut export_manifest = manifest.clone();
-
-    // Filter tools
-    if tools.is_some() {
-        export_manifest
-            .tools
-            .retain(|k, _| tools_to_export.contains(&k));
-    }
-
-    // Filter platforms in manifest and tool paths
-    if platforms.is_some() {
-        export_manifest.platforms = platforms_to_export.clone();
-        for tool in export_manifest.tools.values_mut() {
-            tool.platform_paths
-                .retain(|k, _| platforms_to_export.contains(k));
-        }
-    }
-
-    // Recalculate total size (will be approximate since we don't track per-platform sizes)
-    export_manifest.total_size = export_manifest.tools.values().map(|t| t.size).sum();
-
-    // Write manifest
-    let manifest_json = serde_json::to_string_pretty(&export_manifest)?;
-    let manifest_bytes = manifest_json.as_bytes();
-    let mut header = tar::Header::new_gnu();
-    header.set_path(BUNDLE_MANIFEST)?;
-    header.set_size(manifest_bytes.len() as u64);
-    header.set_mode(0o644);
-    header.set_mtime(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-    );
-    header.set_cksum();
-    tar.append(&header, manifest_bytes)?;
-
-    // Add each tool
     let bundle_store = bundle_dir.join("store");
+    let mut export_manifest = manifest.clone();
+    export_manifest
+        .tools
+        .retain(|k, _| tools_to_export.contains(k));
+    export_manifest.platforms = platforms_to_export.clone();
+
+    // Verify all payloads exist and match recorded digests before creating archive.
+    let mut archive_dirs: Vec<(PathBuf, String)> = Vec::new();
     for tool_name in &tools_to_export {
-        let tool_info = &manifest.tools[*tool_name];
+        let tool_info = &manifest.tools[tool_name];
         let tool_version_path = bundle_store.join(tool_name).join(&tool_info.version);
 
         if !tool_version_path.exists() {
-            eprintln!("  ⚠ {} not found in bundle, skipping", tool_name);
-            continue;
+            return Err(anyhow::anyhow!(
+                "Tool '{}@{}' payload directory is missing from bundle store",
+                tool_name,
+                tool_info.version
+            ));
         }
 
-        // Export only selected platforms
+        if let Some(exported_tool) = export_manifest.tools.get_mut(tool_name) {
+            exported_tool
+                .platform_paths
+                .retain(|k, _| platforms_to_export.contains(k));
+            exported_tool
+                .platform_sizes
+                .retain(|k, _| platforms_to_export.contains(k));
+            exported_tool
+                .platform_digests
+                .retain(|k, _| platforms_to_export.contains(k));
+            exported_tool
+                .platform_abis
+                .retain(|k, _| platforms_to_export.contains(k));
+        }
+
+        let mut added_legacy = false;
         for platform in &platforms_to_export {
             let platform_path = tool_version_path.join(platform);
-            if platform_path.exists() {
-                if verbose {
-                    println!(
-                        "  Adding {} {} [{}]...",
-                        tool_name, tool_info.version, platform
-                    );
-                }
-                add_dir_to_tar(
-                    &mut tar,
-                    &platform_path,
-                    &format!("store/{}/{}/{}", tool_name, tool_info.version, platform),
-                )?;
+            let (source_dir, tar_prefix) = if platform_path.is_dir() {
+                (
+                    platform_path,
+                    format!("store/{}/{}/{}", tool_name, tool_info.version, platform),
+                )
             } else {
-                // Check for legacy v1 structure (no platform subdirectory)
                 let has_platform_subdirs = tool_version_path
                     .read_dir()
                     .map(|d| {
@@ -822,23 +1322,109 @@ pub async fn handle_export(
                     })
                     .unwrap_or(false);
 
-                if !has_platform_subdirs {
-                    // v1 structure - export entire version directory
-                    if verbose {
-                        println!("  Adding {} {} (legacy)...", tool_name, tool_info.version,);
-                    }
-                    add_dir_to_tar(
-                        &mut tar,
-                        &tool_version_path,
-                        &format!("store/{}/{}", tool_name, tool_info.version),
-                    )?;
-                    break; // Only add once for v1 structure
+                if !has_platform_subdirs && !added_legacy {
+                    added_legacy = true;
+                    (
+                        tool_version_path.clone(),
+                        format!("store/{}/{}", tool_name, tool_info.version),
+                    )
+                } else {
+                    return Err(anyhow::anyhow!(
+                        "Tool '{}@{}' is missing payload for platform '{platform}'",
+                        tool_name,
+                        tool_info.version
+                    ));
                 }
+            };
+
+            let (actual_digest, actual_size, file_count) = compute_dir_digest(&source_dir)?;
+            if file_count == 0 {
+                return Err(anyhow::anyhow!(
+                    "Tool '{}@{}' [{platform}] payload directory is empty",
+                    tool_name,
+                    tool_info.version
+                ));
             }
+            if let Some(expected_digest) = tool_info.platform_digests.get(platform)
+                && expected_digest != &actual_digest
+            {
+                return Err(anyhow::anyhow!(
+                    "Bundle payload digest mismatch for '{}@{}' [{platform}]: expected {expected_digest}, found {actual_digest}",
+                    tool_name,
+                    tool_info.version
+                ));
+            }
+            if let Some(exported_tool) = export_manifest.tools.get_mut(tool_name) {
+                exported_tool
+                    .platform_sizes
+                    .insert(platform.clone(), actual_size);
+            }
+            archive_dirs.push((source_dir, tar_prefix));
         }
     }
 
-    tar.finish()?;
+    export_manifest.recalculate_totals();
+
+    println!("Exporting bundle to {}...", output_path.display());
+    if platforms_to_export.len() < manifest.platforms.len() {
+        println!("  Platforms: {}", platforms_to_export.join(", "));
+    }
+
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_output = staging_dir_path(
+        output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+        ".bundle-export",
+    );
+
+    let write_result: Result<()> = (|| {
+        let file = fs::File::create(&tmp_output)
+            .with_context(|| format!("Failed to create {}", tmp_output.display()))?;
+
+        let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut tar = tar::Builder::new(enc);
+
+        let manifest_json = serde_json::to_string_pretty(&export_manifest)?;
+        let manifest_bytes = manifest_json.as_bytes();
+        let mut header = tar::Header::new_gnu();
+        header.set_path(BUNDLE_MANIFEST)?;
+        header.set_size(manifest_bytes.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        );
+        header.set_cksum();
+        tar.append(&header, manifest_bytes)?;
+
+        for (source_dir, tar_prefix) in &archive_dirs {
+            if verbose {
+                println!("  Adding {tar_prefix}...");
+            }
+            add_dir_to_tar(&mut tar, source_dir, tar_prefix)?;
+        }
+
+        tar.finish()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_output);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_output, &output_path) {
+        let _ = fs::remove_file(&tmp_output);
+        return Err(err).with_context(|| format!("Failed to write {}", output_path.display()));
+    }
 
     let file_size = fs::metadata(&output_path)?.len();
     println!(
@@ -875,86 +1461,165 @@ pub async fn handle_import(archive: &Path, force: bool, verbose: bool) -> Result
 
     println!("Importing bundle from {}...", archive.display());
 
-    // Create bundle directory
-    fs::create_dir_all(&bundle_dir)?;
+    let vx_dir = project_root.join(PROJECT_VX_DIR);
+    fs::create_dir_all(&vx_dir)?;
+    let staged_dir = staging_dir_path(&vx_dir, ".bundle-import");
+    fs::create_dir_all(&staged_dir)?;
 
-    // Extract tar.gz archive
-    let file =
-        fs::File::open(archive).with_context(|| format!("Failed to open {}", archive.display()))?;
+    let import_result: Result<BundleManifest> = (|| {
+        // Extract tar.gz archive into staging directory
+        let file = fs::File::open(archive)
+            .with_context(|| format!("Failed to open {}", archive.display()))?;
 
-    let dec = flate2::read::GzDecoder::new(file);
-    let mut tar = tar::Archive::new(dec);
+        let dec = flate2::read::GzDecoder::new(file);
+        let mut tar = tar::Archive::new(dec);
 
-    let mut manifest: Option<BundleManifest> = None;
+        let mut manifest: Option<BundleManifest> = None;
 
-    for entry in tar.entries()? {
-        let mut entry = entry?;
-        let path = entry.path()?.to_path_buf();
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let path = entry.path()?.to_path_buf();
 
-        if path.to_string_lossy() == BUNDLE_MANIFEST {
-            // Read manifest
-            let mut content = String::new();
-            entry.read_to_string(&mut content)?;
-            manifest = Some(serde_json::from_str(&content)?);
-            if verbose {
-                println!("  Found manifest");
-            }
-        } else if path.starts_with("store/") {
-            // Extract tool file
-            let dest_path = bundle_dir.join(&path);
-
-            if let Some(parent) = dest_path.parent() {
-                fs::create_dir_all(parent)?;
+            if !is_safe_archive_path(&path) {
+                return Err(anyhow::anyhow!(
+                    "Refusing unsafe path in bundle archive: {}",
+                    path.display()
+                ));
             }
 
-            let mut file = fs::File::create(&dest_path)?;
-            std::io::copy(&mut entry, &mut file)?;
-
-            // Preserve permissions
-            if let Ok(mode) = entry.header().mode() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&dest_path, fs::Permissions::from_mode(mode))?;
+            if path.to_string_lossy() == BUNDLE_MANIFEST {
+                let mut content = String::new();
+                entry.read_to_string(&mut content)?;
+                manifest = Some(BundleManifest::parse(&content)?);
+                if verbose {
+                    println!("  Found manifest");
                 }
-                let _ = mode; // Suppress unused warning on Windows
-            }
+            } else if path.starts_with("store/") {
+                if !entry.header().entry_type().is_file() {
+                    if entry.header().entry_type().is_dir() {
+                        fs::create_dir_all(staged_dir.join(&path))?;
+                    }
+                    continue;
+                }
 
-            if verbose && path.components().count() == 4 {
-                // Only log top-level tool directories
-                let parts: Vec<_> = path.components().collect();
-                if parts.len() >= 3 {
-                    println!(
-                        "  Extracting {}/{}",
-                        parts[1].as_os_str().to_string_lossy(),
-                        parts[2].as_os_str().to_string_lossy()
-                    );
+                let dest_path = staged_dir.join(&path);
+
+                if let Some(parent) = dest_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+
+                let mut file = fs::File::create(&dest_path)?;
+                std::io::copy(&mut entry, &mut file)?;
+
+                // Preserve permissions
+                if let Ok(mode) = entry.header().mode() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        fs::set_permissions(&dest_path, fs::Permissions::from_mode(mode))?;
+                    }
+                    let _ = mode; // Suppress unused warning on Windows
+                }
+
+                if verbose && path.components().count() == 4 {
+                    let parts: Vec<_> = path.components().collect();
+                    if parts.len() >= 3 {
+                        println!(
+                            "  Extracting {}/{}",
+                            parts[1].as_os_str().to_string_lossy(),
+                            parts[2].as_os_str().to_string_lossy()
+                        );
+                    }
                 }
             }
         }
-    }
 
-    // Write manifest
-    let imported_tools = if let Some(mut manifest) = manifest {
-        manifest.created_at = now_rfc3339();
-        let count = manifest.tools.len();
-        manifest.save(&manifest_path)?;
-        count
-    } else {
-        return Err(anyhow::anyhow!("Archive does not contain a valid manifest"));
+        let mut manifest =
+            manifest.ok_or_else(|| anyhow::anyhow!("Archive does not contain a valid manifest"))?;
+
+        // Verify every declared tool payload exists and matches recorded digests.
+        for (tool_name, tool) in &manifest.tools {
+            if tool.platform_paths.is_empty() {
+                let rel = if !tool.path.is_empty() {
+                    tool.path.clone()
+                } else {
+                    format!("store/{}/{}", tool_name, tool.version)
+                };
+                if !is_safe_archive_path(Path::new(&rel)) {
+                    return Err(anyhow::anyhow!(
+                        "Unsafe path in manifest for tool '{tool_name}': {rel}"
+                    ));
+                }
+                let target_dir = staged_dir.join(&rel);
+                if !target_dir.is_dir() {
+                    return Err(anyhow::anyhow!(
+                        "Archive is missing payload for tool '{}@{}' at '{}'",
+                        tool_name,
+                        tool.version,
+                        rel
+                    ));
+                }
+            } else {
+                for (platform, rel) in &tool.platform_paths {
+                    if !is_safe_archive_path(Path::new(rel)) {
+                        return Err(anyhow::anyhow!(
+                            "Unsafe path in manifest for tool '{tool_name}' [{platform}]: {rel}"
+                        ));
+                    }
+                    let target_dir = staged_dir.join(rel);
+                    if !target_dir.is_dir() {
+                        return Err(anyhow::anyhow!(
+                            "Archive is missing payload for tool '{}@{}' [{platform}] at '{rel}'",
+                            tool_name,
+                            tool.version
+                        ));
+                    }
+                    if let Some(expected_digest) = tool.platform_digests.get(platform) {
+                        let (actual_digest, _, _) = compute_dir_digest(&target_dir)?;
+                        if &actual_digest != expected_digest {
+                            return Err(anyhow::anyhow!(
+                                "Archive payload digest mismatch for '{}@{}' [{platform}]: expected {expected_digest}, found {actual_digest}",
+                                tool_name,
+                                tool.version
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if manifest.created_at.trim().is_empty() {
+            manifest.created_at = now_rfc3339();
+        }
+        manifest.save(&staged_dir.join(BUNDLE_MANIFEST))?;
+        Ok(manifest)
+    })();
+
+    let manifest = match import_result {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staged_dir);
+            return Err(err);
+        }
     };
 
-    println!("\n✓ Bundle imported: {} tools", imported_tools);
+    if let Err(err) = replace_dir(&staged_dir, &bundle_dir) {
+        let _ = fs::remove_dir_all(&staged_dir);
+        return Err(err);
+    }
+
+    println!("\n✓ Bundle imported: {} tools", manifest.tools.len());
     println!("  Location: {}", bundle_dir.display());
 
     Ok(())
 }
 
-/// Add a directory recursively to a tar archive
+/// Add a directory recursively to a tar archive in deterministic sorted order.
 /// Uses append_path_with_name for PAX extension support (long paths)
 fn add_dir_to_tar<W: Write>(tar: &mut tar::Builder<W>, src: &Path, prefix: &str) -> Result<()> {
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
+    let mut entries = fs::read_dir(src)?.collect::<std::result::Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
         let path = entry.path();
         let name = entry.file_name();
         let tar_path = format!("{}/{}", prefix, name.to_string_lossy());
@@ -1037,8 +1702,15 @@ mod tests {
                 version: "3.12.12".to_string(),
                 path: "store/python/3.12.12".to_string(),
                 platform_paths: HashMap::new(),
+                platform_sizes: BTreeMap::new(),
+                platform_digests: BTreeMap::new(),
+                platform_abis: BTreeMap::new(),
                 size: 100_000_000,
-                source: "/home/user/.vx/store/python/3.12.12".to_string(),
+                source: "python-build-standalone".to_string(),
+                checksum: None,
+                rez_build: None,
+                rez_source_id: None,
+                metadata: BTreeMap::new(),
             },
         );
 
