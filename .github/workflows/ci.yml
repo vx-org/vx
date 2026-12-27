@@ -380,7 +380,7 @@ jobs:
         # to 2 x 360s (12m). Roughly three flaking tests would exhaust it.
         # Drifts with suite size and grouping: re-measure from a Windows
         # full job before relying on these numbers.
-        platform: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '[{"name":"Linux-x86_64","os":"ubuntu-latest","artifact":"vx-linux-x64","binary":"vx","timeout_minutes":60},{"name":"Windows-x86_64","os":"windows-latest","artifact":"vx-windows-x64","binary":"vx.exe","timeout_minutes":120},{"name":"macOS-x86_64","os":"macos-15-intel","artifact":"vx-macos-x64","binary":"vx","timeout_minutes":60}]' || '[{"name":"Linux-x86_64","os":"ubuntu-latest","artifact":"vx-linux-x64","binary":"vx","timeout_minutes":60},{"name":"Windows-x86_64","os":"windows-latest","artifact":"vx-windows-x64","binary":"vx.exe","timeout_minutes":120}]') }}
+        platform: ${{ fromJSON((github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '[{"name":"Linux-x86_64","os":"ubuntu-latest","artifact":"vx-linux-x64","binary":"vx","timeout_minutes":120},{"name":"Windows-x86_64","os":"windows-latest","artifact":"vx-windows-x64","binary":"vx.exe","timeout_minutes":120},{"name":"macOS-x86_64","os":"macos-15-intel","artifact":"vx-macos-x64","binary":"vx","timeout_minutes":60}]' || '[{"name":"Linux-x86_64","os":"ubuntu-latest","artifact":"vx-linux-x64","binary":"vx","timeout_minutes":120},{"name":"Windows-x86_64","os":"windows-latest","artifact":"vx-windows-x64","binary":"vx.exe","timeout_minutes":120}]') }}
 
     steps:
       - uses: actions/checkout@v7

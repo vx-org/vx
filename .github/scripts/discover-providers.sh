@@ -127,6 +127,9 @@ DISCOVERY_OUTPUT=$("${DISCOVERY_CMD[@]}")
 
 TOTAL_RUNTIMES="0"
 TESTABLE_RUNTIMES="0"
+PACKAGE_ALIAS_PROVIDERS="0"
+SKIPPED_ALWAYS_RUNTIMES="0"
+ALL_PROVIDERS_STATIC_OR_SKIPPED="false"
 LINUX_COUNT="0"
 MACOS_COUNT="0"
 WINDOWS_COUNT="0"
@@ -144,6 +147,9 @@ while IFS='=' read -r key value; do
     case "$key" in
         total-runtimes) TOTAL_RUNTIMES="$value" ;;
         testable-runtimes) TESTABLE_RUNTIMES="$value" ;;
+        package-alias-providers) PACKAGE_ALIAS_PROVIDERS="$value" ;;
+        skipped-always-runtimes) SKIPPED_ALWAYS_RUNTIMES="$value" ;;
+        all-providers-static-or-skipped) ALL_PROVIDERS_STATIC_OR_SKIPPED="$value" ;;
         linux-count) LINUX_COUNT="$value" ;;
         macos-count) MACOS_COUNT="$value" ;;
         windows-count) WINDOWS_COUNT="$value" ;;
@@ -190,6 +196,9 @@ output_line "has-macos=$HAS_MACOS"
 output_line "has-windows=$HAS_WINDOWS"
 output_line "total-runtimes=$TOTAL_RUNTIMES"
 output_line "testable-runtimes=$TESTABLE_RUNTIMES"
+output_line "package-alias-providers=$PACKAGE_ALIAS_PROVIDERS"
+output_line "skipped-always-runtimes=$SKIPPED_ALWAYS_RUNTIMES"
+output_line "all-providers-static-or-skipped=$ALL_PROVIDERS_STATIC_OR_SKIPPED"
 
 # Generate summary if requested
 if [ -n "$SUMMARY_FILE" ]; then
@@ -209,6 +218,9 @@ if [ -n "$SUMMARY_FILE" ]; then
         echo "- Provider filter: ${PROVIDER_FILTER:-<all>}"
         echo "- Total runtimes discovered: $TOTAL_RUNTIMES"
         echo "- Testable runtimes after CI filters: $TESTABLE_RUNTIMES"
+        echo "- Package-alias providers excluded: $PACKAGE_ALIAS_PROVIDERS"
+        echo "- Always-skipped runtimes excluded: $SKIPPED_ALWAYS_RUNTIMES"
+        echo "- All filtered providers static-only or skipped: $ALL_PROVIDERS_STATIC_OR_SKIPPED"
         echo ""
         echo "### Skipped Runtimes (CI-incompatible)"
 
