@@ -80,6 +80,20 @@ def _cmake_platform(ctx):
     key = "{}/{}".format(ctx.platform.os, ctx.platform.arch)
     return _CMAKE_PLATFORMS.get(key)
 
+
+def _cmake_bin_subdir(ctx):
+    # macOS universal tarballs ship an app bundle (CMake.app/Contents/bin).
+    if ctx.platform.os == "macos":
+        return "CMake.app/Contents/bin"
+    return "bin"
+
+
+def _cmake_runtime_exe(ctx):
+    runtime = getattr(ctx, "runtime_name", None) or "cmake"
+    if ctx.platform.os == "windows":
+        return runtime + ".exe"
+    return runtime
+
 # ---------------------------------------------------------------------------
 # download_url
 # ---------------------------------------------------------------------------
@@ -99,16 +113,21 @@ def download_url(ctx, version):
 # ---------------------------------------------------------------------------
 
 def install_layout(ctx, version):
-    platform = _cmake_platform(ctx)
-    exe      = "cmake.exe" if ctx.platform.os == "windows" else "cmake"
-    strip    = ""
+    platform   = _cmake_platform(ctx)
+    bin_subdir = _cmake_bin_subdir(ctx)
+    ext        = ".exe" if ctx.platform.os == "windows" else ""
+    strip      = ""
     if platform:
         cmake_os, cmake_arch, _ = platform[0], platform[1], platform[2]
         strip = "cmake-{}-{}-{}".format(version, cmake_os, cmake_arch)
     return {
-        "type":             "archive",
-        "strip_prefix":     strip,
-        "executable_paths": ["bin/" + exe, "bin/cmake"],
+        "type":         "archive",
+        "strip_prefix": strip,
+        "executable_paths": [
+            bin_subdir + "/cmake" + ext,
+            bin_subdir + "/ctest" + ext,
+            bin_subdir + "/cpack" + ext,
+        ],
     }
 
 # ---------------------------------------------------------------------------
@@ -131,12 +150,14 @@ def store_root(ctx):
 
 
 def get_execute_path(ctx, _version):
-    exe = "cmake.exe" if ctx.platform.os == "windows" else "cmake"
-    return ctx.install_dir + "/bin/" + exe
+    bin_subdir = _cmake_bin_subdir(ctx)
+    exe = _cmake_runtime_exe(ctx)
+    return ctx.install_dir + "/" + bin_subdir + "/" + exe
 
 
 def environment(ctx, _version):
-    return [{"op": "prepend", "key": "PATH", "value": ctx.install_dir + "/bin"}]
+    bin_subdir = _cmake_bin_subdir(ctx)
+    return [{"op": "prepend", "key": "PATH", "value": ctx.install_dir + "/" + bin_subdir}]
 
 
 def post_install(_ctx, _version):
