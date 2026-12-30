@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 
+## [0.9.43](https://github.com/vx-org/vx/compare/v0.9.42...v0.9.43) (2026-12-27)
+
+
+### Features
+
+* add CodeBuddy provider ([5cbeacc](https://github.com/vx-org/vx/commit/5cbeacc252610fa705b2ef506f7ac80496524d04))
+* add CodeBuddy provider ([39e79b9](https://github.com/vx-org/vx/commit/39e79b96768b65508d2bf0dead5fe816d03c6b60))
+* support explicitly configured Rez runtime sources ([#1261](https://github.com/vx-org/vx/issues/1261)) ([a8b5fca](https://github.com/vx-org/vx/commit/a8b5fca6f3e401387a3a8806e1e6059d16757b1d))
+
+
+### Bug Fixes
+
+* **ci:** allow package alias provider checks ([6970a15](https://github.com/vx-org/vx/commit/6970a159c0fe22b9c406526f2b9801ab75b9a55b))
+* **ci:** guard empty provider discovery and align checkout ([048d9a4](https://github.com/vx-org/vx/commit/048d9a4c6a2835705529e57310c1d32c8d3d2137))
+* extend Linux full test timeout ([3d8c6e0](https://github.com/vx-org/vx/commit/3d8c6e0195ecff9b7ded4ba8a5a3ca4a2047f1a2))
+* isolate portable bundle identity and harden offline lifecycle ([#1265](https://github.com/vx-org/vx/issues/1265)) ([c29e616](https://github.com/vx-org/vx/commit/c29e61625746cebbdb0eb977c2ee41d2f959b19c)), refs [#1266](https://github.com/vx-org/vx/issues/1266)
+* preserve Linux ABI in provider hooks ([#1251](https://github.com/vx-org/vx/issues/1251)) ([b77aebb](https://github.com/vx-org/vx/commit/b77aebb375e255b90c697460bd2e6f576d3dbd31))
+
 ## [0.9.42](https://github.com/vx-org/vx/compare/v0.9.41...v0.9.42) (2026-12-25)
 
 
